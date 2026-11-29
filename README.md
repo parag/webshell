@@ -16,6 +16,7 @@ This is ~300 lines of server code. No build step, no framework. One script to se
 
 - **Project organization** — group terminal sessions into projects; delete a project to terminate all its sessions
 - **Persistent sessions** — powered by tmux; close the browser, come back later, pick up where you left off
+- **Comes back after a restart** — a session that ended in a reboot reopens in the folder it was working in, with its Claude Code conversation resumed
 - **First-visit setup** — no config files needed; set your password on first visit
 - **Quick session switching** — slide-out sidebar lets you jump between any session across all projects
 - **Change password** — update your password anytime from the sidebar settings
@@ -197,6 +198,23 @@ tailscale serve status
 ```
 
 Open `https://<machine>.<tailnet>.ts.net/` from any device on the tailnet.
+
+### After a restart
+
+tmux keeps sessions in memory, so a reboot (or `tmux kill-server`) ends all of them.
+The list of sessions is in SQLite and survives. Every 20 seconds webshell notes, for
+each live session, the folder it is working in and whether Claude Code is running in
+it, and which conversation (read from `~/.claude/sessions/<pid>.json`, falling back
+to the `--resume` id on the command line).
+
+Ended sessions show as "ended · tap to reopen" or "ended · tap to resume Claude".
+Opening one, from the list or in a grid pane, creates the tmux session again in that
+folder and, for a Claude session, types `claude --resume <id>` into it (`claude
+--continue` when the id is not known). Nothing is restarted until you open it, and a
+reply Claude was in the middle of when the machine went down is not recovered; the
+conversation up to that point is.
+
+The LaunchAgent above starts webshell itself at login.
 
 ### Notes
 

@@ -970,10 +970,17 @@
     return `${Math.floor(s / 86400)}d ago`;
   }
 
+  // A session whose tmux session is gone (closed, or the machine restarted).
+  // Opening it brings it back in its folder, with Claude Code resumed if it had it.
+  function endedText(s) {
+    return s.resumes_claude ? 'ended &middot; tap to resume Claude' : 'ended &middot; tap to reopen';
+  }
+
   function sessionRowHtml(s, opts) {
     const { fetchedAt, showProject } = opts || {};
     const pid = escAttr(s.project_id != null && showProject ? s.project_id : opts.pid);
     const status = !s.alive ? 'dead' : s.attached ? 'attached' : 'detached';
+    const statusText = s.alive ? status : endedText(s);
     let when;
     if (s.alive && s.idle != null) {
       when = `active ${relTime(s.idle, fetchedAt)}`;
@@ -998,7 +1005,7 @@
         <div class="session-status ${status}"></div>
         <div class="card-info">
           <h3>${title}</h3>
-          <p>${claude}${status} &middot; ${escAttr(when)}</p>
+          <p>${claude}${statusText} &middot; ${escAttr(when)}</p>
           ${preview}
         </div>
         <button class="card-delete" data-delete-session="${escAttr(s.id)}" data-session-project="${pid}" title="Delete">&times;</button>
@@ -1344,7 +1351,7 @@
         const date = new Date(s.created_at * 1000);
         const timeStr = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
         const statusClass = !s.alive ? 'dead' : s.attached ? 'attached' : 'detached';
-        const statusText = !s.alive ? 'dead' : s.attached ? 'attached' : 'detached';
+        const statusText = !s.alive ? endedText(s) : s.attached ? 'attached' : 'detached';
         return `
           <div class="card" data-tmux="${s.tmux_name}" data-session-name="${s.name}">
             <div class="session-status ${statusClass}"></div>
