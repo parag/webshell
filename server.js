@@ -13,6 +13,7 @@ const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const { clientKey, isLoopback } = require('./lib/client-key');
 const { getSessionInfo, getActivityMap } = require('./lib/session-info');
+const { snapshotLiveSessions, reviveCommand, pickDir } = require('./lib/revive');
 const HOME_DIR = os.homedir();
 const DATA_DIR = path.join(__dirname, 'data');
 
@@ -52,6 +53,15 @@ try {
   db.exec("ALTER TABLE projects ADD COLUMN directory TEXT DEFAULT NULL");
 } catch {
   // column already exists
+}
+
+// Migration: what a session needs to come back after a restart (see lib/revive.js)
+for (const col of ['was_claude INTEGER NOT NULL DEFAULT 0', 'claude_session_id TEXT DEFAULT NULL', 'last_cwd TEXT DEFAULT NULL']) {
+  try {
+    db.exec(`ALTER TABLE sessions ADD COLUMN ${col}`);
+  } catch {
+    // column already exists
+  }
 }
 
 // Migration: tie each token to the password it was issued under (password-file mode)
@@ -468,6 +478,88 @@ function tmuxHasSession(name) {
   }
 }
 
+// --- Coming back after a restart ---
+// tmux sessions do not survive a reboot. While a session is alive, keep a note of
+// its folder and of the Claude Code conversation running in it, so that opening
+// it later can put it back the way it was.
+
+const RECORD_INTERVAL_MS = 20 * 1000;
+// A session must be seen without Claude this many times in a row before the note
+// is cleared. During shutdown Claude can die a moment before tmux does; one such
+// sighting must not erase what the restart needs.
+const CLAUDE_GONE_CHECKS = 2;
+const claudeGoneCount = new Map();
+
+function recordLiveSessions() {
+  const live = snapshotLiveSessions();
+  if (live.size === 0) return;
+  const rows = db.prepare('SELECT id, tmux_name, was_claude, claude_session_id, last_cwd FROM sessions').all();
+  const update = db.prepare('UPDATE sessions SET was_claude = ?, claude_session_id = ?, last_cwd = ? WHERE id = ?');
+  for (const row of rows) {
+    const s = live.get(row.tmux_name);
+    if (!s) continue;
+    let wasClaude = row.was_claude;
+    let claudeId = row.claude_session_id;
+    let cwd = row.last_cwd;
+    if (s.isClaude) {
+      claudeGoneCount.delete(row.id);
+      wasClaude = 1;
+      // Keep the last known id if this look could not read one.
+      claudeId = s.claudeSessionId || claudeId;
+      cwd = s.cwd || cwd;
+    } else {
+      const gone = (claudeGoneCount.get(row.id) || 0) + 1;
+      claudeGoneCount.set(row.id, gone);
+      if (row.was_claude && gone < CLAUDE_GONE_CHECKS) continue; // wait for a second look
+      wasClaude = 0;
+      claudeId = null;
+      cwd = s.cwd || cwd;
+    }
+    if (wasClaude !== row.was_claude || claudeId !== row.claude_session_id || cwd !== row.last_cwd) {
+      update.run(wasClaude, claudeId, cwd, row.id);
+    }
+  }
+}
+
+function recordLiveSessionsSafe() {
+  try {
+    recordLiveSessions();
+  } catch (e) {
+    console.error('recording live sessions failed:', e.message);
+  }
+}
+
+recordLiveSessionsSafe();
+setInterval(recordLiveSessionsSafe, RECORD_INTERVAL_MS).unref();
+
+// Create the tmux session again: in the folder it was last working in, and with
+// its Claude Code conversation resumed if it had one. `row` is the session's DB
+// row joined with its project's directory, or undefined for a name not in the DB.
+// Throws if tmux cannot create the session.
+function reviveTmuxSession(tmuxName, row) {
+  const cwd = pickDir([row && row.last_cwd, row && row.directory, HOME_DIR]);
+  execFileSync('tmux', ['new-session', '-d', '-s', tmuxName, '-c', cwd], { timeout: 5000, stdio: 'ignore' });
+  const cmd = reviveCommand(row);
+  if (!cmd) return;
+  try {
+    // Typed into the shell (not run as the session's command) so that leaving
+    // Claude drops back to a prompt instead of ending the session.
+    execFileSync('tmux', ['send-keys', '-t', '=' + tmuxName + ':', '-l', cmd], { timeout: 5000, stdio: 'ignore' });
+    execFileSync('tmux', ['send-keys', '-t', '=' + tmuxName + ':', 'Enter'], { timeout: 5000, stdio: 'ignore' });
+    console.log(`revived ${tmuxName} in ${cwd}: ${cmd}`);
+  } catch (e) {
+    console.error(`revived ${tmuxName} but could not start Claude:`, e.message);
+  }
+}
+
+function sessionRowForRevive(tmuxName) {
+  return db.prepare(`
+    SELECT s.was_claude, s.claude_session_id, s.last_cwd, p.directory
+    FROM sessions s JOIN projects p ON p.id = s.project_id
+    WHERE s.tmux_name = ?
+  `).get(tmuxName);
+}
+
 // --- Tmux sessions API (all sessions on the tmux server) ---
 
 app.get('/api/tmux/sessions', authMiddleware, (req, res) => {
@@ -611,9 +703,12 @@ function enrichSessions(rows) {
   const info = getSessionInfo(rows.map(r => r.tmux_name));
   const out = rows.map(s => {
     const i = info.get(s.tmux_name);
+    const { was_claude, ...rest } = s;
     return {
-      ...s,
+      ...rest,
       alive: !!i,
+      // Opening an ended session resumes Claude Code in it (see lib/revive.js).
+      resumes_claude: !i && !!was_claude,
       attached: i ? i.attached : false,
       last_activity: i ? i.activity || null : null,
       idle: i ? i.idle : null,
@@ -630,7 +725,7 @@ function enrichSessions(rows) {
 // Every project session, for the flat "Recent" list on the home page.
 app.get('/api/sessions', authMiddleware, (req, res) => {
   const rows = db.prepare(`
-    SELECT s.id, s.name, s.tmux_name, s.created_at, s.project_id,
+    SELECT s.id, s.name, s.tmux_name, s.created_at, s.project_id, s.was_claude,
            p.name AS project_name, p.directory AS project_directory
     FROM sessions s JOIN projects p ON p.id = s.project_id
   `).all();
@@ -692,7 +787,7 @@ app.get('/api/projects/:id/sessions', authMiddleware, (req, res) => {
   if (isNaN(projectId)) return res.status(400).json({ error: 'Invalid project id.' });
 
   const sessions = db.prepare(
-    'SELECT id, name, tmux_name, created_at FROM sessions WHERE project_id = ? ORDER BY created_at DESC'
+    'SELECT id, name, tmux_name, created_at, was_claude FROM sessions WHERE project_id = ? ORDER BY created_at DESC'
   ).all(projectId);
 
   res.json(enrichSessions(sessions));
@@ -937,8 +1032,19 @@ wss.on('connection', (ws, req) => {
       return;
     }
     if (!tmuxHasSession(tmuxName)) {
-      ws.close(4404, 'session not found');
-      return;
+      // One of ours that ended (for example in a restart): bring it back.
+      // Any other name is only ever attached to, never created.
+      const row = sessionRowForRevive(tmuxName);
+      if (!row) {
+        ws.close(4404, 'session not found');
+        return;
+      }
+      try {
+        reviveTmuxSession(tmuxName, row);
+      } catch {
+        ws.close(1011, 'Failed to create session');
+        return;
+      }
     }
     bridgePty(ws, '=' + tmuxName, () => {
       if (ws.readyState !== 1) return;
@@ -954,10 +1060,10 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
-  // Ensure tmux session exists
+  // Ensure tmux session exists; one that ended comes back where it left off
   if (!tmuxHasSession(tmuxName)) {
     try {
-      execFileSync('tmux', ['new-session', '-d', '-s', tmuxName, '-c', HOME_DIR], { timeout: 5000, stdio: 'ignore' });
+      reviveTmuxSession(tmuxName, sessionRowForRevive(tmuxName));
     } catch {
       ws.close(1011, 'Failed to create session');
       return;
