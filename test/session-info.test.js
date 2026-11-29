@@ -74,3 +74,65 @@ test('summarizeScreen: plain shell keeps last 5 non-empty lines, truncates long 
   assert.strictEqual(s.lines[3].length, 201);
   assert.strictEqual(s.lines[4], '$');
 });
+
+// --- "last updated" = when the text changed, not when tmux saw output ---
+const { contentText, sameContent, noteContent } = require('../lib/session-info');
+
+function claudeScreen(width, bodyLines, footer = '  ? for shortcuts') {
+  const rule = '─'.repeat(width);
+  return [...bodyLines, rule, '❯ ', rule, footer, '', ''].join('\n');
+}
+
+test('a redraw at another width/height gives the same key', () => {
+  const wide = claudeScreen(160, [
+    'older output that scrolled up',
+    '⏺ I updated the outreach list and sent the first batch of ten emails to the leads you approved.',
+    '  ⎿  10 sent, 0 failed',
+  ]);
+  // Same text re-wrapped by the program at 90 columns (the older line is still in
+  // the scrollback that is captured with the screen).
+  const narrow = claudeScreen(90, [
+    'older output that',
+    'scrolled up',
+    '⏺ I updated the outreach list and sent the first batch of ten',
+    '  emails to the leads you approved.',
+    '  ⎿  10 sent, 0 failed',
+  ]);
+  assert.ok(sameContent(summarizeScreen(wide).text, summarizeScreen(narrow).text));
+});
+
+test('a shorter window showing less of a long output gives the same key', () => {
+  const tail = Array.from({ length: 12 }, (_, i) => `  line ${i}: processed lead batch item number ${i} ok`);
+  const tall = claudeScreen(100, ['header that only the tall window shows', ...tail]);
+  const short = claudeScreen(60, tail.slice(4));
+  assert.ok(sameContent(summarizeScreen(tall).text, summarizeScreen(short).text));
+});
+
+test('new output or a ticking counter is a change; typing in the input box is not', () => {
+  const txt = body => summarizeScreen(claudeScreen(80, body)).text;
+  const a = txt(['⏺ Working on it', '✻ Thinking… (12s · esc to interrupt)']);
+  const b = txt(['⏺ Working on it', '✻ Thinking… (13s · esc to interrupt)']);
+  const c = txt(['⏺ Working on it', '⏺ Done.']);
+  assert.ok(!sameContent(a, b));
+  assert.ok(!sameContent(a, c));
+  const typed = summarizeScreen(claudeScreen(80, ['⏺ Working on it', '⏺ Done.']).replace('❯ ', '❯ hello')).text;
+  assert.ok(sameContent(typed, c));
+  assert.strictEqual(contentText(['a b', '─────']), contentText(['ab']));
+});
+
+test('output printed below an old Claude frame (Claude exited) is not hidden', () => {
+  const screen = claudeScreen(80, ['⏺ Done.']).trimEnd() + '\n^C\n$ echo hi\nhi\n$ ls\nfile-a  file-b\n$';
+  const s = summarizeScreen(screen);
+  assert.ok(!s.claudeScreen);
+  assert.deepStrictEqual(s.lines.slice(-2), ['file-a  file-b', '$']);
+});
+
+test('noteContent: seeds from tmux, keeps time on same key, moves on change', () => {
+  const name = 'test-' + Math.random();
+  const t1 = 'x'.repeat(100) + 'first state of the screen';
+  const t2 = 'x'.repeat(100) + 'second state of the screen';
+  assert.strictEqual(noteContent(name, t1, 1000, 5000), 1000);  // first sight: tmux time
+  assert.strictEqual(noteContent(name, t1, 4900, 5100), 1000);  // tmux bumped by a redraw, text same
+  assert.strictEqual(noteContent(name, t2, 5200, 5200), 5200);  // text changed
+  assert.strictEqual(noteContent(name + 'x', t1, 0, 7000), 7000); // no tmux time: now
+});
