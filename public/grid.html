@@ -6,7 +6,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0d1117">
-<title>Grid — webshell</title>
+<title>Grid</title>
 <link rel="stylesheet" href="/vendor/xterm/xterm.css">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -1275,6 +1275,18 @@
       for (const p of panes.values()) if (!p.el.hidden) p.requestFit();
     });
   }
+
+  // Browser tab: "<machine name> - Grid" (same name as the main page; see Settings there).
+  const MACHINE_KEY = 'webshell.machineName';
+  function applyMachineName(name) {
+    document.title = name ? `${name} - Grid` : 'Grid';
+  }
+  try { applyMachineName(localStorage.getItem(MACHINE_KEY) || ''); } catch {}
+  api('GET', '/api/settings/machine').then(r => (r.ok ? r.json() : null)).then(m => {
+    if (!m) return;
+    applyMachineName(m.name);
+    try { localStorage.setItem(MACHINE_KEY, m.name); } catch {}
+  }).catch(() => {});
 
   loadGrid();
 })();

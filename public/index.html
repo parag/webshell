@@ -406,7 +406,7 @@
 
 <!-- Login -->
 <div id="login-view" class="auth-view" style="display:none">
-  <h1>Terminal</h1>
+  <h1 id="login-title">Terminal</h1>
   <p>Enter password to connect</p>
   <input type="password" id="password-input" placeholder="Password" autocomplete="current-password">
   <button class="btn btn-primary" id="login-btn">Sign In</button>
@@ -550,6 +550,17 @@
   <div class="modal" style="max-height:85vh;overflow-y:auto">
     <h2>Settings</h2>
 
+    <h3 style="font-size:14px;color:#8b949e;margin-bottom:12px">Machine name</h3>
+    <p style="font-size:12px;color:#6e7681;margin-bottom:12px">Shown in the browser tab, like &ldquo;MacMini - Terminal&rdquo;, so you can tell machines apart. Leave empty to use the computer's own name.</p>
+    <input type="text" id="mn-name" maxlength="40" placeholder="Machine name" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="modal-error" id="mn-error"></div>
+    <div class="modal-success" id="mn-success"></div>
+    <div class="modal-actions" style="margin-bottom:20px">
+      <button class="btn btn-primary" id="mn-save" style="max-width:none">Save</button>
+    </div>
+
+    <hr style="border:none;border-top:1px solid #21262d;margin:0 0 20px">
+
     <div id="cp-section">
     <h3 style="font-size:14px;color:#8b949e;margin-bottom:12px">Change Password</h3>
     <input type="password" id="cp-current" placeholder="Current password" autocomplete="current-password">
@@ -623,6 +634,36 @@
 
   // --- Views ---
   const allViews = ['setup', 'login', 'projects', 'sessions', 'terminal', 'files', 'fileview'];
+  // --- Machine name ---
+  // The browser tab reads "<machine name> - Terminal". The name is kept in
+  // localStorage too, so the tab is right from the first paint next time.
+  const MACHINE_KEY = 'webshell.machineName';
+  let machineNameLoaded = false;
+
+  function applyMachineName(name) {
+    const title = name ? `${name} - Terminal` : 'Terminal';
+    document.title = title;
+    document.getElementById('login-title').textContent = title;
+    try {
+      if (name) localStorage.setItem(MACHINE_KEY, name);
+      else localStorage.removeItem(MACHINE_KEY);
+    } catch {}
+  }
+  try { applyMachineName(localStorage.getItem(MACHINE_KEY) || ''); } catch {}
+
+  // Needs a signed-in token. Returns { name, custom, default } or null.
+  async function loadMachineName() {
+    try {
+      const m = await apiJson('GET', '/api/settings/machine');
+      if (!m || !m.name) return null;
+      machineNameLoaded = true;
+      applyMachineName(m.name);
+      return m;
+    } catch {
+      return null;
+    }
+  }
+
   function showView(name) {
     // The sessions list now lives inline on the projects (home) view. Anything
     // that still routes to 'sessions' lands on home with that project expanded.
@@ -638,6 +679,7 @@
       document.getElementById(v + '-view').style.display = 'none';
     });
     document.getElementById(name + '-view').style.display = 'flex';
+    if (name === 'projects' && token && !machineNameLoaded) loadMachineName();
     if (name === 'projects') loadProjects();
     if (name === 'sessions') loadSessions();
   }
@@ -682,6 +724,14 @@
     document.getElementById('tg-success').style.display = 'none';
     // Load telegram config
     loadTelegramConfig();
+    // Load machine name
+    document.getElementById('mn-error').style.display = 'none';
+    document.getElementById('mn-success').style.display = 'none';
+    loadMachineName().then(m => {
+      if (!m) return;
+      document.getElementById('mn-name').value = m.custom;
+      document.getElementById('mn-name').placeholder = m.default;
+    });
     document.getElementById('settings-modal').classList.add('active');
   });
 
@@ -865,6 +915,26 @@
     }
   });
   document.getElementById('cp-confirm').addEventListener('keydown', e => { if (e.key === 'Enter') document.getElementById('cp-save').click(); });
+
+  // Machine name
+  document.getElementById('mn-save').addEventListener('click', async () => {
+    const mnError = document.getElementById('mn-error');
+    const mnSuccess = document.getElementById('mn-success');
+    mnError.style.display = 'none';
+    mnSuccess.style.display = 'none';
+    try {
+      const m = await apiJson('POST', '/api/settings/machine', { name: document.getElementById('mn-name').value });
+      if (!m || !m.name) throw new Error('save failed');
+      applyMachineName(m.name);
+      document.getElementById('mn-name').value = m.custom;
+      mnSuccess.textContent = `Saved. This tab now reads "${m.name} - Terminal".`;
+      mnSuccess.style.display = 'block';
+    } catch {
+      mnError.textContent = 'Failed to save.';
+      mnError.style.display = 'block';
+    }
+  });
+  document.getElementById('mn-name').addEventListener('keydown', e => { if (e.key === 'Enter') document.getElementById('mn-save').click(); });
 
   // Telegram Notifications
   async function loadTelegramConfig() {
@@ -1942,7 +2012,8 @@
   async function init() {
     try {
       const res = await fetch('/api/setup-status');
-      const { setup_done, password_file } = await res.json();
+      const { setup_done, password_file, machine_name } = await res.json();
+      if (machine_name) applyMachineName(machine_name);
       // Password lives in a file on the server: no in-app password change
       if (password_file) document.getElementById('cp-section').style.display = 'none';
       if (!setup_done) {

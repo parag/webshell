@@ -20,6 +20,7 @@ This is ~300 lines of server code. No build step, no framework. One script to se
 - **First-visit setup** — no config files needed; set your password on first visit
 - **Quick session switching** — slide-out sidebar lets you jump between any session across all projects
 - **Change password** — update your password anytime from the sidebar settings
+- **Machine name in the tab** — the browser tab reads "MacMini - Terminal"; set the name in Settings so tabs for different machines are easy to tell apart
 - **Mobile-optimized** — full-screen terminal with touch support, virtual keyboard handling
 - **Secure** — HTTPS via Let's Encrypt, bcrypt-hashed password, no unnecessary open ports
 - **Autosuggestions** — zsh + oh-my-zsh + zsh-autosuggestions out of the box
@@ -243,7 +244,13 @@ The LaunchAgent above starts webshell itself at login.
 5. Tap any session to resume it
 6. Tap **←** to detach (session stays alive)
 7. Tap the **hamburger menu** (top-left) to open the sidebar — switch between any session across all projects without navigating back
-8. Tap **Settings** in the sidebar to change your password
+8. Tap **Settings** in the sidebar to change your password or the machine name
+
+The machine name is what the browser tab shows: "MacMini - Terminal", and "MacMini - Grid"
+on the grid page. Until you set one it is the computer's own name (on macOS the name from
+System Settings, elsewhere the host name). A name you set is also shown on the sign-in
+page; the computer's own name is only shown after sign-in. Up to 40 characters; save an
+empty name to go back to the default.
 
 ## Architecture
 
