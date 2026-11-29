@@ -12,6 +12,7 @@ const bcrypt = require('bcryptjs');
 
 const multer = require('multer');
 const { clientKey, isLoopback } = require('./lib/client-key');
+const { getSessionInfo, getActivityMap } = require('./lib/session-info');
 const HOME_DIR = os.homedir();
 const DATA_DIR = path.join(__dirname, 'data');
 
@@ -449,23 +450,6 @@ function resolveDir(dir) {
 
 // --- tmux helpers ---
 
-function getTmuxSessions() {
-  try {
-    const output = execFileSync(
-      'tmux', ['list-sessions', '-F', '#{session_name}||#{session_attached}'],
-      { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }
-    );
-    const map = {};
-    output.trim().split('\n').filter(Boolean).forEach(line => {
-      const [name, attached] = line.split('||');
-      map[name] = { attached: parseInt(attached, 10) > 0 };
-    });
-    return map;
-  } catch {
-    return {};
-  }
-}
-
 function killTmuxSession(tmuxName) {
   try {
     execFileSync('tmux', ['kill-session', '-t', '=' + tmuxName], { timeout: 5000, stdio: 'ignore' });
@@ -603,7 +587,54 @@ app.get('/api/projects', authMiddleware, (req, res) => {
     GROUP BY p.id
     ORDER BY p.created_at DESC
   `).all();
+  // Most recently active project first (by its sessions' latest tmux activity).
+  const activity = getActivityMap();
+  const now = Math.floor(Date.now() / 1000);
+  const tmuxRows = db.prepare('SELECT project_id, tmux_name FROM sessions').all();
+  const latest = new Map();
+  for (const r of tmuxRows) {
+    const a = activity.get(r.tmux_name) || 0;
+    if (a > (latest.get(r.project_id) || 0)) latest.set(r.project_id, a);
+  }
+  for (const p of projects) {
+    const a = latest.get(p.id) || 0;
+    p.last_activity = a || null;
+    p.idle = a ? Math.max(0, now - a) : null;
+  }
+  projects.sort((x, y) => (y.last_activity || 0) - (x.last_activity || 0) || y.created_at - x.created_at);
   res.json(projects);
+});
+
+// Sessions with live details: last activity, Claude Code or not, screen preview.
+// Alive sessions first, most recently active first; dead ones after, newest first.
+function enrichSessions(rows) {
+  const info = getSessionInfo(rows.map(r => r.tmux_name));
+  const out = rows.map(s => {
+    const i = info.get(s.tmux_name);
+    return {
+      ...s,
+      alive: !!i,
+      attached: i ? i.attached : false,
+      last_activity: i ? i.activity || null : null,
+      idle: i ? i.idle : null,
+      command: i ? i.command : null,
+      is_claude: i ? i.isClaude : false,
+      claude_busy: i ? i.claudeBusy : false,
+      preview: i ? i.preview : [],
+    };
+  });
+  out.sort((a, b) => (b.alive - a.alive) || ((b.last_activity || 0) - (a.last_activity || 0)) || (b.created_at - a.created_at));
+  return out;
+}
+
+// Every project session, for the flat "Recent" list on the home page.
+app.get('/api/sessions', authMiddleware, (req, res) => {
+  const rows = db.prepare(`
+    SELECT s.id, s.name, s.tmux_name, s.created_at, s.project_id,
+           p.name AS project_name, p.directory AS project_directory
+    FROM sessions s JOIN projects p ON p.id = s.project_id
+  `).all();
+  res.json(enrichSessions(rows));
 });
 
 app.post('/api/projects', authMiddleware, (req, res) => {
@@ -664,13 +695,7 @@ app.get('/api/projects/:id/sessions', authMiddleware, (req, res) => {
     'SELECT id, name, tmux_name, created_at FROM sessions WHERE project_id = ? ORDER BY created_at DESC'
   ).all(projectId);
 
-  const tmux = getTmuxSessions();
-  const result = sessions.map(s => ({
-    ...s,
-    attached: tmux[s.tmux_name]?.attached || false,
-    alive: s.tmux_name in tmux,
-  }));
-  res.json(result);
+  res.json(enrichSessions(sessions));
 });
 
 app.post('/api/projects/:id/sessions', authMiddleware, (req, res) => {
