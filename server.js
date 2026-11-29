@@ -14,6 +14,7 @@ const multer = require('multer');
 const { clientKey, isLoopback } = require('./lib/client-key');
 const { getSessionInfo, getActivityMap } = require('./lib/session-info');
 const { snapshotLiveSessions, reviveCommand, pickDir } = require('./lib/revive');
+const { cleanMachineName, systemMachineName } = require('./lib/machine-name');
 const HOME_DIR = os.homedir();
 const DATA_DIR = path.join(__dirname, 'data');
 
@@ -242,7 +243,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // Check if first-time setup is needed
 app.get('/api/setup-status', (req, res) => {
-  res.json({ setup_done: isSetupDone(), password_file: !!PASSWORD_FILE });
+  // Only a name the owner chose is shown before sign-in, never the host name.
+  res.json({ setup_done: isSetupDone(), password_file: !!PASSWORD_FILE, machine_name: getSetting('machine_name') || null });
 });
 
 // --- Login rate limit: 5 failures per minute per client, then an escalating lockout ---
@@ -379,6 +381,29 @@ app.post('/api/change-password', authMiddleware, (req, res) => {
 });
 
 // --- Telegram API ---
+
+// The machine's name, shown in the browser tab as "<name> - Terminal".
+const SYSTEM_MACHINE_NAME = systemMachineName();
+
+function machineNameInfo() {
+  const custom = getSetting('machine_name') || '';
+  const fallback = SYSTEM_MACHINE_NAME;
+  return { name: custom || fallback, custom, default: fallback };
+}
+
+app.get('/api/settings/machine', authMiddleware, (req, res) => {
+  res.json(machineNameInfo());
+});
+
+// An empty name goes back to the computer's own name.
+app.post('/api/settings/machine', authMiddleware, (req, res) => {
+  const raw = (req.body || {}).name;
+  if (typeof raw !== 'string') return res.status(400).json({ error: 'name is required' });
+  const name = cleanMachineName(raw);
+  if (name) setSetting('machine_name', name);
+  else db.prepare("DELETE FROM settings WHERE key = 'machine_name'").run();
+  res.json(machineNameInfo());
+});
 
 app.get('/api/settings/telegram', authMiddleware, (req, res) => {
   const config = getTelegramConfig();
