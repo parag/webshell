@@ -264,10 +264,12 @@ empty name to go back to the default.
 ## All machines (one view of every webshell)
 
 If you run webshell on several machines, pick the one that can reach all the others
-(for example a laptop on your tailnet) and use its **All machines** tab on the home page.
+(for example a laptop on your tailnet) and add the others there. The **All machines** tab
+only shows on a webshell that has at least one other machine added, so the machines you
+do not use as the hub stay uncluttered.
 
-1. Tap **+ Add machine** and enter the other webshell's address, like
-   `https://mini.example.ts.net`.
+1. Open **Settings** and tap **+ Add a machine** (or **+ Add machine** on the tab once it
+   is there), and enter the other webshell's address, like `https://mini.example.ts.net`.
 2. Sign in with that machine's webshell password.
 3. Its sessions appear in the list next to this machine's, most recently active first,
    each tagged with its machine name. Tap one to open its terminal here.

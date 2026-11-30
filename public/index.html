@@ -156,6 +156,7 @@
   .card-rename:hover { color: #58a6ff; }
   .terminal-title { cursor: pointer; }
   .home-tabs { display: flex; gap: 4px; padding: 10px 16px 0; }
+  .home-tabs button[hidden] { display: none; }
   .home-tabs button {
     flex: 1; background: #161b22; color: #8b949e; border: 1px solid #21262d; border-radius: 8px;
     font-size: 14px; font-weight: 600; padding: 8px 12px; min-height: 40px; cursor: pointer;
@@ -449,7 +450,7 @@
   <div class="home-tabs" id="home-tabs" role="tablist">
     <button role="tab" data-mode="projects" aria-selected="true">By project</button>
     <button role="tab" data-mode="recent" aria-selected="false" title="Every session, most recently updated first">Recent</button>
-    <button role="tab" data-mode="machines" aria-selected="false" title="Every session on this machine and on the other machines you add">All machines</button>
+    <button role="tab" data-mode="machines" id="machines-tab" hidden aria-selected="false" title="Every session on this machine and on the other machines you add">All machines</button>
   </div>
   <div class="item-list" id="projects-list"></div>
 </div>
@@ -640,6 +641,14 @@
     <hr style="border:none;border-top:1px solid #21262d;margin:0 0 20px">
     </div>
 
+    <h3 style="font-size:14px;color:#8b949e;margin-bottom:12px">All machines</h3>
+    <p style="font-size:12px;color:#6e7681;margin-bottom:12px">Run webshell on other machines too? Add them here to see every session on every machine in one list. An <b>All machines</b> tab appears on the home page once one is added.</p>
+    <div class="modal-actions" style="margin-bottom:20px">
+      <button class="btn btn-secondary" id="settings-add-machine" style="max-width:none">+ Add a machine</button>
+    </div>
+
+    <hr style="border:none;border-top:1px solid #21262d;margin:0 0 20px">
+
     <h3 style="font-size:14px;color:#8b949e;margin-bottom:12px">Telegram Notifications</h3>
     <p style="font-size:12px;color:#6e7681;margin-bottom:12px">Get notified when commands taking &gt;10s finish. Create a bot via <a href="https://t.me/BotFather" target="_blank" style="color:#58a6ff">@BotFather</a>.</p>
     <input type="text" id="tg-bot-token" placeholder="Bot token" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -746,6 +755,7 @@
     });
     document.getElementById(name + '-view').style.display = 'flex';
     if (name === 'projects' && token && !machineNameLoaded) loadMachineName();
+    if (name === 'projects' && token) refreshMachinesTab();
     if (name === 'projects') loadProjects();
     if (name === 'sessions') loadSessions();
   }
@@ -1193,6 +1203,31 @@
   // This machine's server fetches the other machines' lists and relays their
   // terminals, so everything on this tab goes through this one webshell.
   let loadMachinesSeq = 0;
+
+  // The tab only shows on a webshell that has other machines added; the first
+  // one is added from Settings. Without any, a remembered "All machines" choice
+  // falls back to the project list.
+  const machinesTab = document.getElementById('machines-tab');
+  function setHomeMode(mode) {
+    if (homeMode === mode) return;
+    homeMode = mode;
+    try { localStorage.setItem(HOME_MODE_KEY, homeMode); } catch {}
+    applyHomeMode();
+    projectsScrollTop = 0;
+    loadProjects();
+  }
+  async function refreshMachinesTab() {
+    try {
+      const list = await apiJson('GET', '/api/machines');
+      if (!Array.isArray(list)) return;
+      machinesTab.hidden = list.length === 0;
+      if (list.length === 0 && homeMode === 'machines') setHomeMode('projects');
+    } catch {}
+  }
+  document.getElementById('settings-add-machine').addEventListener('click', () => {
+    document.getElementById('settings-modal').classList.remove('active');
+    openMachineAdd();
+  });
   let machinesShown = {}; // id -> { name, url }
 
   function machineChipHtml(m) {
@@ -1260,9 +1295,7 @@
       rows.sort((a, b) => (b.s.alive - a.s.alive) || (idle(a) - idle(b)) || ((b.s.created_at || 0) - (a.s.created_at || 0)));
       const bar = '<div class="machine-bar">' + data.machines.map(machineChipHtml).join('')
         + '<button class="machine-chip add" data-machine-add>+ Add machine</button></div>';
-      const hint = data.machines.length === 1
-        ? '<div class="list-empty" style="padding:24px 20px"><span>&#127760;</span>Only this machine so far.<br>Add your other webshell machines to see all their sessions here.</div>'
-        : '';
+      const hint = '';
       const list = rows.length
         ? '<div class="project-sessions" style="display:block;border-top:1px solid #30363d;border-radius:10px">'
           + rows.map(r => machineRowHtml(r.s, r.m, fetchedAt)).join('') + '</div>'
@@ -1315,7 +1348,9 @@
     }, document.getElementById('machine-add-error'));
     if (!m) return;
     machineAddModal.classList.remove('active');
-    loadMachines();
+    machinesTab.hidden = false;
+    if (homeMode === 'machines') loadMachines();
+    else setHomeMode('machines');
     openMachineSignin(m.id, m.name, m.url);
   });
   ['machine-add-url', 'machine-add-name'].forEach(id => document.getElementById(id).addEventListener('keydown', e => {
@@ -1540,7 +1575,8 @@
       const m = machinesShown[removeBtn.dataset.machineRemove];
       if (m && confirm(`Remove ${m.name} from All machines? Its sessions keep running.`)) {
         try { await api('DELETE', `/api/machines/${encodeURIComponent(removeBtn.dataset.machineRemove)}`); } catch {}
-        loadMachines();
+        await refreshMachinesTab(); // removing the last one hides the tab
+        if (homeMode === 'machines') loadMachines();
       }
       return;
     }
