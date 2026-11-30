@@ -365,6 +365,8 @@
     font-family: 'Menlo', 'DejaVu Sans Mono', 'Consolas', monospace;
   }
   .fileview-content pre code { background: none; padding: 0; }
+  .fileview-content pre { position: relative; }
+  .fileview-line-mark { position: absolute; left: 0; right: 0; background: rgba(88,166,255,0.2); pointer-events: none; }
   .fileview-content img { max-width: 100%; border-radius: 8px; }
   /* Markdown styles */
   .fileview-content.markdown-body { color: #e6edf3; }
@@ -1959,6 +1961,174 @@
     }
   }
 
+  // --- File links in the terminal ---
+  // Programs print file paths as plain text ("send/draft.md", "server.js:42").
+  // Path-looking words on screen are sent to the server, which answers with the
+  // ones that are existing files for this session; those become links that open
+  // in the file viewer. A long path that the program wrapped onto the next
+  // row(s) is tried joined as well.
+  const PATH_TOKEN_RE = /[\p{L}\p{N}_.~@%+=,\-\/:]+/gu;
+  const BARE_FILE_RE = /^[\p{L}\p{N}_@%+=,-][\p{L}\p{N}_.@%+=,-]*\.[A-Za-z][A-Za-z0-9]{0,7}$/u;
+  const PATH_FOUND_TTL = 120 * 1000;
+  const PATH_MISSING_TTL = 20 * 1000;
+  const PATH_JOIN_ROWS = 4;
+  let pathCache = new Map(); // candidate -> { found: {path,name,line}|null, at }
+  let pathCacheKey = '';     // the session the cache belongs to
+
+  // Path-looking words in a string, as { text, start, end } (end exclusive).
+  function pathTokens(str) {
+    const out = [];
+    for (const m of str.matchAll(PATH_TOKEN_RE)) {
+      if (m[0].includes('://')) continue; // a web address; those are links already
+      let text = m[0];
+      let start = m.index;
+      const lead = text.match(/^[:,=]+/);
+      if (lead) { text = text.slice(lead[0].length); start += lead[0].length; }
+      text = text.replace(/[.,:;=]+$/, '');
+      if (!text || text.length > 300) continue;
+      const core = text.replace(/:\d+(?::\d+)?$/, '');
+      if (/^[\d\/.:,-]+$/.test(core)) continue; // 1/2, 30/11/2026, 3.5
+      const ok = core.includes('/') ? /[\p{L}\p{N}]/u.test(core) : BARE_FILE_RE.test(core);
+      if (ok) out.push({ text, start, end: start + text.length });
+    }
+    return out;
+  }
+
+  // One screen row as text, with the cell column of each character (wide
+  // characters take two cells, so string positions are not columns).
+  function terminalRow(term, y) {
+    const line = term.buffer.active.getLine(y);
+    if (!line) return null;
+    let text = '';
+    const cols = [];
+    for (let x = 0; x < line.length; x++) {
+      const cell = line.getCell(x);
+      if (!cell || cell.getWidth() === 0) continue;
+      const chars = cell.getChars() || ' ';
+      for (let i = 0; i < chars.length; i++) cols.push(x);
+      text += chars;
+    }
+    const trimmed = text.replace(/\s+$/, '');
+    return { text: trimmed, cols };
+  }
+
+  // Candidates that start on row y: each word on its own, and a word that runs
+  // to the end of the row joined with what continues on the next row(s).
+  // Each is { cand, y1, x1, y2, x2 } with inclusive cell positions.
+  function pathCandidatesFrom(term, y) {
+    const row = terminalRow(term, y);
+    if (!row || !row.text) return [];
+    const out = [];
+    for (const t of pathTokens(row.text)) {
+      out.push({ cand: t.text, y1: y, x1: row.cols[t.start], y2: y, x2: row.cols[t.end - 1] });
+    }
+    // The last run of path characters, if it reaches the end of the row.
+    const tail = row.text.match(/[\p{L}\p{N}_.~@%+=,\-\/:]+$/u);
+    if (tail && !tail[0].includes('://')) {
+      let joined = tail[0].replace(/^[:,=]+/, '');
+      const startIdx = row.text.length - joined.length;
+      for (let k = 1; k < PATH_JOIN_ROWS && joined; k++) {
+        const next = terminalRow(term, y + k);
+        if (!next || !next.text) break;
+        const indent = next.text.length - next.text.trimStart().length;
+        const head = next.text.slice(indent).match(/^[\p{L}\p{N}_.~@%+=,\-\/:]+/u);
+        if (!head) break;
+        joined += head[0];
+        const text = joined.replace(/[.,:;=]+$/, '');
+        if (text.length > 300) break;
+        const core = text.replace(/:\d+(?::\d+)?$/, '');
+        if (core.includes('/') || BARE_FILE_RE.test(core)) {
+          const endIdx = indent + head[0].length - (joined.length - text.length) - 1;
+          if (endIdx >= indent) out.push({ cand: text, y1: y, x1: row.cols[startIdx], y2: y + k, x2: next.cols[endIdx] });
+        }
+        if (indent + head[0].length < next.text.length) break; // the row goes on with other text
+      }
+    }
+    return out;
+  }
+
+  function pathCacheFor(tmuxName) {
+    const key = `${currentMachineId || ''}|${tmuxName}`;
+    if (key !== pathCacheKey || pathCache.size > 3000) { pathCache = new Map(); pathCacheKey = key; }
+    return pathCache;
+  }
+  function pathCached(cand) {
+    const e = pathCache.get(cand);
+    if (!e) return undefined;
+    if (Date.now() - e.at > (e.found ? PATH_FOUND_TTL : PATH_MISSING_TTL)) return undefined;
+    return e.found;
+  }
+
+  // Ask the server which candidates are files; fills the cache.
+  async function resolvePaths(cands) {
+    const tmuxName = currentTmuxName;
+    if (!tmuxName) return;
+    const cache = pathCacheFor(tmuxName);
+    const need = [...new Set(cands)].filter(c => pathCached(c) === undefined).slice(0, 80);
+    if (!need.length) return;
+    const url = currentMachineId ? `/api/machines/${encodeURIComponent(currentMachineId)}/paths/resolve` : '/api/paths/resolve';
+    try {
+      const res = await api('POST', url, { session: tmuxName, candidates: need });
+      const data = res.ok ? await res.json() : null;
+      if (!data || !data.found || cache !== pathCache) return;
+      const at = Date.now();
+      for (const c of need) cache.set(c, { found: data.found[c] || null, at });
+    } catch {}
+  }
+
+  function registerFileLinks(term) {
+    pathCacheFor(currentTmuxName);
+
+    term.registerLinkProvider({
+      provideLinks(lineNumber, callback) {
+        const y = lineNumber - 1;
+        // Links on this row may have started up to a few rows above it.
+        let items = [];
+        for (let r = Math.max(0, y - PATH_JOIN_ROWS + 1); r <= y; r++) items = items.concat(pathCandidatesFrom(term, r));
+        items = items.filter(i => i.y1 <= y && i.y2 >= y);
+        const finish = () => {
+          if (term !== currentTerm) return callback(undefined);
+          const hits = items.filter(i => pathCached(i.cand)).sort((a, b) => b.cand.length - a.cand.length);
+          const pos = (yy, xx) => yy * 100000 + xx;
+          const taken = [];
+          const links = [];
+          for (const i of hits) {
+            const a = pos(i.y1, i.x1);
+            const b = pos(i.y2, i.x2);
+            if (taken.some(t => a <= t[1] && b >= t[0])) continue; // inside a longer link
+            taken.push([a, b]);
+            const found = pathCached(i.cand);
+            links.push({
+              range: { start: { x: i.x1 + 1, y: i.y1 + 1 }, end: { x: i.x2 + 1, y: i.y2 + 1 } },
+              text: i.cand,
+              decorations: { underline: true, pointerCursor: true },
+              activate: () => openFileViewer(found.path, found.name, { from: 'terminal', line: found.line, machineId: currentMachineId }),
+            });
+          }
+          callback(links.length ? links : undefined);
+        };
+        if (items.some(i => pathCached(i.cand) === undefined)) resolvePaths(items.map(i => i.cand)).then(finish, finish);
+        else finish();
+      },
+    });
+
+    // Look up what is on screen shortly after it settles, so a tap on a path
+    // (which has no hover first) finds the answer ready.
+    let timer = null;
+    term.onRender(() => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (term !== currentTerm || document.hidden) return;
+        if (document.getElementById('terminal-view').style.display !== 'flex') return;
+        const top = term.buffer.active.viewportY;
+        let cands = [];
+        for (let r = top; r < top + term.rows; r++) cands = cands.concat(pathCandidatesFrom(term, r).map(i => i.cand));
+        resolvePaths(cands);
+      }, 500);
+    });
+  }
+
   // machineId: set when the session is on another machine (All machines tab).
   function connectToSession(tmuxName, machineId) {
     currentMachineId = machineId || null;
@@ -1993,6 +2163,7 @@
     fitAddon = new window.FitAddon.FitAddon();
     term.loadAddon(fitAddon);
     term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
+    registerFileLinks(term);
     term.open(terminalContainer);
     setTimeout(() => { fitAddon.fit(); }, 50);
 
@@ -2232,9 +2403,22 @@
   // --- File Viewer ---
   let currentViewFilePath = null;
 
-  async function openFileViewer(filePath, fileName) {
+  // opts.from 'terminal': Back returns to the open terminal, not the file browser.
+  // opts.machineId: the file is on another machine (a relayed terminal).
+  // opts.line: scroll to and mark this line (text files).
+  let fileViewFrom = null;
+  let fileViewMachine = null;
+  function fileApiPath(kind, filePath) {
+    const base = fileViewMachine ? `/api/machines/${encodeURIComponent(fileViewMachine)}/files/` : '/api/files/';
+    return `${base}${kind}?path=${encodeURIComponent(filePath)}`;
+  }
+
+  async function openFileViewer(filePath, fileName, opts) {
+    fileViewFrom = (opts && opts.from) || null;
+    fileViewMachine = (opts && opts.machineId) || null;
     currentViewFilePath = filePath;
     document.getElementById('fileview-name').textContent = fileName;
+    document.getElementById('fileview-name').title = filePath;
     const content = document.getElementById('fileview-content');
     content.className = 'fileview-content';
     content.innerHTML = '<div style="text-align:center;padding:40px;color:#8b949e">Loading...</div>';
@@ -2256,7 +2440,7 @@
     }
 
     try {
-      const res = await api('GET', `/api/files/read?path=${encodeURIComponent(filePath)}`);
+      const res = await api('GET', fileApiPath('read', filePath));
       const data = await res.json();
       if (!res.ok) {
         content.innerHTML = `<div style="text-align:center;padding:40px;color:#8b949e">${data.error}<br><br>Use the Download button instead.</div>`;
@@ -2298,6 +2482,7 @@
           } catch {}
         }
         content.innerHTML = `<pre><code class="hljs">${highlighted}</code></pre>`;
+        if (opts && opts.line) markFileLine(content, data.content, opts.line);
       }
     } catch {
       content.innerHTML = '<div style="text-align:center;padding:40px;color:#f85149">Failed to load file</div>';
@@ -2308,7 +2493,7 @@
   // so the token never goes into a URL. The previous blob URL is released.
   let lastBlobUrl = null;
   async function fetchFileBlobUrl(filePath) {
-    const res = await api('GET', `/api/files/download?path=${encodeURIComponent(filePath)}`);
+    const res = await api('GET', fileApiPath('download', filePath));
     if (!res.ok) throw new Error('download failed');
     const blob = await res.blob();
     if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
@@ -2320,7 +2505,33 @@
     return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
+  // Scroll a text file to one line and tint it.
+  function markFileLine(content, text, line) {
+    const pre = content.querySelector('pre');
+    const total = text.split('\n').length;
+    if (!pre || line < 1 || line > total) return;
+    const cs = getComputedStyle(pre);
+    const padTop = parseFloat(cs.paddingTop) || 0;
+    const lineHeight = (pre.scrollHeight - padTop - (parseFloat(cs.paddingBottom) || 0)) / total;
+    const mark = document.createElement('div');
+    mark.className = 'fileview-line-mark';
+    mark.style.top = `${padTop + (line - 1) * lineHeight}px`;
+    mark.style.height = `${lineHeight}px`;
+    pre.appendChild(mark);
+    content.scrollTop = Math.max(0, pre.offsetTop + padTop + (line - 1) * lineHeight - content.clientHeight / 3);
+  }
+
   document.getElementById('fileview-back-btn').addEventListener('click', () => {
+    if (fileViewFrom === 'terminal' && currentTmuxName && currentTerm) {
+      // The terminal was only hidden; show it again and catch up.
+      showView('terminal');
+      setTimeout(() => {
+        if (fitAddon) fitAddon.fit();
+        if (currentTerm) currentTerm.focus();
+        if (currentTmuxName && (!currentWs || currentWs.readyState > 1) && !reconnectTimeout) wsConnect(currentTmuxName);
+      }, 50);
+      return;
+    }
     loadFiles(currentFilesDir);
   });
 

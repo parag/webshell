@@ -23,6 +23,8 @@ const {
   normalizeMachineUrl, parseMachines, publicMachine, machineWsUrl, pickSessions,
   SESSION_RE, ID_RE, MAX_MACHINES,
 } = require('./lib/machines');
+const { resolveCandidates } = require('./lib/paths');
+const { Readable } = require('stream');
 const HOME_DIR = os.homedir();
 const DATA_DIR = path.join(__dirname, 'data');
 
@@ -969,6 +971,67 @@ app.delete('/api/machines/:id', authMiddleware, async (req, res) => {
   res.json({ ok: true });
 });
 
+// File links in a relayed terminal: the paths are on the other machine, so ask it.
+// These never answer 401 (to the page that would mean its own sign-in ended).
+app.post('/api/machines/:id/paths/resolve', authMiddleware, async (req, res) => {
+  const m = findMachine(req, res);
+  if (!m) return;
+  const found = {};
+  if (m.token) {
+    try {
+      const { session, candidates } = req.body || {};
+      const r = await machineFetch(m, 'POST', '/api/paths/resolve', { session, candidates });
+      if (r.status === 401) forgetMachineToken(m.id, m.token);
+      const got = r.status === 200 && r.json && r.json.found;
+      if (got && typeof got === 'object') {
+        for (const [k, v] of Object.entries(got).slice(0, 200)) {
+          if (!v || typeof v.path !== 'string' || !path.isAbsolute(v.path)) continue;
+          found[k] = { path: v.path, name: path.basename(v.path), line: Number.isInteger(v.line) ? v.line : null };
+        }
+      }
+    } catch {
+      // unreachable, or an older webshell without this call: no links
+    }
+  }
+  res.json({ found });
+});
+
+app.get('/api/machines/:id/files/read', authMiddleware, async (req, res) => {
+  const m = findMachine(req, res);
+  if (!m) return;
+  if (typeof req.query.path !== 'string' || !req.query.path) return res.status(400).json({ error: 'path is required' });
+  try {
+    const r = await machineFetch(m, 'GET', `/api/files/read?path=${encodeURIComponent(req.query.path)}`);
+    if (r.status === 401) forgetMachineToken(m.id, m.token);
+    if (r.status === 401 || !r.json) return res.status(502).json({ error: `Could not read the file on ${m.name}.` });
+    res.status(r.status).json(r.json);
+  } catch {
+    res.status(502).json({ error: `Could not reach ${m.name}.` });
+  }
+});
+
+app.get('/api/machines/:id/files/download', authMiddleware, async (req, res) => {
+  const m = findMachine(req, res);
+  if (!m) return;
+  if (typeof req.query.path !== 'string' || !req.query.path) return res.status(400).json({ error: 'path is required' });
+  try {
+    const r = await fetch(`${m.url}/api/files/download?path=${encodeURIComponent(req.query.path)}`, {
+      headers: m.token ? { Authorization: `Bearer ${m.token}` } : {},
+      redirect: 'error',
+      signal: AbortSignal.timeout(120 * 1000),
+    });
+    if (r.status === 401) forgetMachineToken(m.id, m.token);
+    if (!r.ok || !r.body) return res.status(r.status === 404 ? 404 : 502).json({ error: `Could not download the file from ${m.name}.` });
+    res.setHeader('Content-Type', r.headers.get('content-type') || 'application/octet-stream');
+    const length = r.headers.get('content-length');
+    if (length) res.setHeader('Content-Length', length);
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(req.query.path))}`);
+    Readable.fromWeb(r.body).on('error', () => res.destroy()).pipe(res);
+  } catch {
+    if (!res.headersSent) res.status(502).json({ error: `Could not reach ${m.name}.` });
+  }
+});
+
 // status: ok | signed_out | unreachable | error
 async function machineSessions(m) {
   const base = publicMachine(m);
@@ -1168,6 +1231,35 @@ app.delete('/api/sessions/:id', authMiddleware, (req, res) => {
   dropLabels([session.tmux_name]);
   db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
   res.json({ ok: true });
+});
+
+// --- File links in the terminal (see lib/paths.js) ---
+// The terminal page sends the path-looking words on screen; the answer lists the
+// ones that are existing files, so only those become links.
+
+let liveSnapshot = { at: 0, map: new Map() };
+function liveSessionsCached() {
+  if (Date.now() - liveSnapshot.at > 5000) liveSnapshot = { at: Date.now(), map: snapshotLiveSessions() };
+  return liveSnapshot.map;
+}
+
+// Folders a session is working in, most specific first: where its program
+// (Claude Code, or the shell) is now, where it was last seen, its project's folder.
+function sessionBases(tmuxName) {
+  const live = liveSessionsCached().get(tmuxName);
+  const row = sessionRowForRevive(tmuxName);
+  return [live && live.cwd, row && row.last_cwd, row && row.directory].filter(Boolean);
+}
+
+app.post('/api/paths/resolve', authMiddleware, async (req, res) => {
+  const { session, candidates } = req.body || {};
+  if (typeof session !== 'string' || !TMUX_NAME_RE.test(session)) return res.status(400).json({ error: 'Invalid session name.' });
+  if (!Array.isArray(candidates)) return res.status(400).json({ error: 'candidates must be a list.' });
+  try {
+    res.json({ found: await resolveCandidates(candidates.filter(c => typeof c === 'string'), sessionBases(session)) });
+  } catch {
+    res.json({ found: {} });
+  }
 });
 
 // --- Files API ---
