@@ -20,6 +20,7 @@ This is ~300 lines of server code. No build step, no framework. One script to se
 - **First-visit setup** — no config files needed; set your password on first visit
 - **Quick session switching** — slide-out sidebar lets you jump between any session across all projects
 - **Change password** — update your password anytime from the sidebar settings
+- **File paths you can tap** — in an open terminal, a path a program prints (`send/draft.md`, `server.js:42`) is a link when the file exists; it opens in the built-in viewer, and Back returns to the terminal
 - **All machines** — add your other webshell machines to one of them and see every session on every machine in one list, with terminals opening in place
 - **Session nicknames** — give any session a free-text name ("Fix login bug") from the home page, the Recent list, the terminal header or a grid pane; it shows everywhere, and the tmux session is not renamed
 - **Machine name in the tab** — the browser tab reads "MacMini - Terminal"; set the name in Settings so tabs for different machines are easy to tell apart
@@ -260,6 +261,30 @@ on the grid page. Until you set one it is the computer's own name (on macOS the 
 System Settings, elsewhere the host name). A name you set is also shown on the sign-in
 page; the computer's own name is only shown after sign-in. Up to 40 characters; save an
 empty name to go back to the default.
+
+## File links in the terminal
+
+Programs such as Claude Code print file paths as plain text. In the terminal view (not
+the grid), webshell sends the path-looking words on screen to the server
+(`POST /api/paths/resolve`), and the ones that are existing files become links: underlined
+on hover, opened with a click or tap. The file opens in the viewer (Markdown rendered, code
+highlighted, images shown, Download for anything else) and **Back** returns to the same
+terminal, still connected. `file.js:42` scrolls to that line and marks it.
+
+How a path is found (see `lib/paths.js`):
+
+1. as written, for absolute and `~/` paths;
+2. against the folder the session's program is in (Claude Code's own folder, else the
+   shell's), then each parent folder up to the home folder;
+3. as the tail of a path anywhere below those folders, so `send/draft.md` finds
+   `projects/zerodha/send/draft.md`. This search is bounded (6 levels, 3000 folders, 0.4 s)
+   and skips hidden folders, `node_modules` and similar; when several files match, the
+   most recently changed one wins.
+
+A long path that the program wrapped onto the next row is tried joined, so both halves are
+one link. Paths containing spaces are not recognised, and folders are not linked. For a
+session on another machine (All machines), the lookup and the file are relayed to that
+machine, which needs this version too; without it there are simply no links.
 
 ## All machines (one view of every webshell)
 
