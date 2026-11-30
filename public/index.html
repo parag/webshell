@@ -134,6 +134,10 @@
   .session-row .card-info p .tag { margin-left: 0; margin-right: 6px; vertical-align: 1px; }
   .title-project { color: #8b949e; font-weight: 500; }
   .title-sep { color: #6e7681; margin: 0 6px; font-weight: 400; }
+  .title-tmux { color: #6e7681; font-weight: 400; font-size: 12px; margin-left: 8px; }
+  .card-rename { font-size: 16px; }
+  .card-rename:hover { color: #58a6ff; }
+  .terminal-title { cursor: pointer; }
   .home-tabs { display: flex; gap: 4px; padding: 10px 16px 0; }
   .home-tabs button {
     flex: 1; background: #161b22; color: #8b949e; border: 1px solid #21262d; border-radius: 8px;
@@ -532,6 +536,20 @@
   </div>
 </div>
 
+<!-- Rename Session Modal -->
+<div class="modal-overlay" id="rename-modal">
+  <div class="modal">
+    <h2>Name this session</h2>
+    <p style="font-size:12px;color:#6e7681;margin-bottom:12px">Shown in place of <b id="rename-original"></b> on every page, including the grid. Leave empty to go back to the original name.</p>
+    <input type="text" id="rename-input" maxlength="60" placeholder="e.g. Fix login bug" autocomplete="off" spellcheck="false">
+    <div class="modal-error" id="rename-error"></div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="rename-cancel">Cancel</button>
+      <button class="btn btn-primary" id="rename-save" style="max-width:none">Save</button>
+    </div>
+  </div>
+</div>
+
 <!-- New Session Modal -->
 <div class="modal-overlay" id="session-modal">
   <div class="modal">
@@ -752,9 +770,10 @@
         const sessionsHtml = p.sessions.map(s => {
           const statusClass = !s.alive ? 'dead' : s.attached ? 'attached' : 'detached';
           const isActive = s.tmux_name === currentTmuxName;
+          noteLabel(s);
           return `<div class="sidebar-session${isActive ? ' active' : ''}" data-sb-tmux="${s.tmux_name}" data-sb-name="${s.name}" data-sb-project-id="${p.id}" data-sb-project-name="${p.name}">
             <div class="sb-dot ${statusClass}"></div>
-            <span class="sb-name">${s.name}</span>
+            <span class="sb-name" title="${escAttr(s.name)}">${escAttr(s.label || s.name)}</span>
           </div>`;
         }).join('');
 
@@ -1048,6 +1067,11 @@
 
   function sessionRowHtml(s, opts) {
     const { fetchedAt, showProject } = opts || {};
+    noteLabel(s);
+    // A nickname replaces the session's own name, which stays visible beside it.
+    const nameHtml = s.label
+      ? `${escAttr(s.label)}<span class="title-tmux">${escAttr(s.name)}</span>`
+      : escAttr(s.name);
     const pid = escAttr(s.project_id != null && showProject ? s.project_id : opts.pid);
     const status = !s.alive ? 'dead' : s.attached ? 'attached' : 'detached';
     const statusText = s.alive ? status : endedText(s);
@@ -1063,8 +1087,8 @@
       : '';
     // Recent list: "Project → Session" as the title; inside a project, just the session.
     const title = showProject && s.project_name
-      ? `<span class="title-project">${escAttr(s.project_name)}</span><span class="title-sep">&rarr;</span>${escAttr(s.name)}`
-      : escAttr(s.name);
+      ? `<span class="title-project">${escAttr(s.project_name)}</span><span class="title-sep">&rarr;</span>${nameHtml}`
+      : nameHtml;
     const preview = s.alive
       ? `<div class="session-preview">${(s.preview && s.preview.length)
           ? s.preview.map(l => `<div>${escAttr(l)}</div>`).join('')
@@ -1078,6 +1102,7 @@
           <p>${claude}${statusText} &middot; ${escAttr(when)}</p>
           ${preview}
         </div>
+        <button class="card-delete card-rename" data-rename-session="${escAttr(s.tmux_name)}" data-session-project="${pid}" title="Rename" aria-label="Rename ${escAttr(s.label || s.name)}">&#9998;</button>
         <button class="card-delete" data-delete-session="${escAttr(s.id)}" data-session-project="${pid}" title="Delete">&times;</button>
       </div>`;
   }
@@ -1310,6 +1335,17 @@
       loadProjectSessions(retryBtn.dataset.retrySessions);
       return;
     }
+    const renameBtn = e.target.closest('[data-rename-session]');
+    if (renameBtn) {
+      e.stopPropagation();
+      const pid = renameBtn.dataset.sessionProject;
+      const row = renameBtn.closest('.session-row');
+      openRename(renameBtn.dataset.renameSession, row ? row.dataset.sessionName : '', () => {
+        if (homeMode === 'recent') loadRecent();
+        else loadProjectSessions(pid);
+      });
+      return;
+    }
     const delSession = e.target.closest('[data-delete-session]');
     if (delSession) {
       e.stopPropagation();
@@ -1453,6 +1489,57 @@
     }
   });
 
+  // --- Session nicknames ---
+  // tmuxName -> nickname, refreshed whenever sessions are listed. A nickname is
+  // shown in place of the session name everywhere; the tmux session is not renamed.
+  const sessionLabels = {};
+  function noteLabel(s) {
+    if (s.label) sessionLabels[s.tmux_name] = s.label;
+    else delete sessionLabels[s.tmux_name];
+  }
+
+  const renameModal = document.getElementById('rename-modal');
+  const renameInput = document.getElementById('rename-input');
+  const renameError = document.getElementById('rename-error');
+  let renameTarget = null; // { tmux, after }
+
+  function openRename(tmux, name, after) {
+    renameTarget = { tmux, after };
+    document.getElementById('rename-original').textContent = name || tmux;
+    renameInput.value = sessionLabels[tmux] || '';
+    renameError.style.display = 'none';
+    renameModal.classList.add('active');
+    setTimeout(() => { renameInput.focus(); renameInput.select(); }, 100);
+  }
+  function closeRename() {
+    renameModal.classList.remove('active');
+    renameTarget = null;
+    if (currentTerm && document.getElementById('terminal-view').style.display !== 'none') currentTerm.focus();
+  }
+  document.getElementById('rename-cancel').addEventListener('click', closeRename);
+  renameModal.addEventListener('click', e => { if (e.target === renameModal) closeRename(); });
+  document.getElementById('rename-save').addEventListener('click', async () => {
+    if (!renameTarget) return;
+    const { tmux, after } = renameTarget;
+    renameError.style.display = 'none';
+    try {
+      const res = await api('PUT', `/api/labels/${encodeURIComponent(tmux)}`, { label: renameInput.value });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save.');
+      noteLabel({ tmux_name: tmux, label: data.label });
+      closeRename();
+      if (currentTmuxName === tmux) renderTerminalTitle();
+      if (after) after();
+    } catch (e) {
+      renameError.textContent = e.message || 'Failed to save.';
+      renameError.style.display = 'block';
+    }
+  });
+  renameInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter') document.getElementById('rename-save').click();
+    else if (e.key === 'Escape') closeRename();
+  });
+
   // New session modal
   const sessionModal = document.getElementById('session-modal');
   const sessionNameInput = document.getElementById('session-name-input');
@@ -1493,6 +1580,14 @@
   const terminalTitle = document.getElementById('terminal-title');
   const connStatus = document.getElementById('conn-status');
   const terminalContainer = document.getElementById('terminal-container');
+
+  function renderTerminalTitle() {
+    terminalTitle.innerHTML = `<span class="breadcrumb-project">${escAttr(currentProject.name)}</span> / ${escAttr(sessionLabels[currentTmuxName] || currentSessionName)}`;
+    terminalTitle.title = 'Tap to rename';
+  }
+  terminalTitle.addEventListener('click', () => {
+    if (currentTmuxName) openRename(currentTmuxName, currentSessionName, null);
+  });
 
   function cleanupConnection() {
     if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
@@ -1593,7 +1688,7 @@
 
   function connectToSession(tmuxName) {
     currentTmuxName = tmuxName;
-    terminalTitle.innerHTML = `<span class="breadcrumb-project">${currentProject.name}</span> / ${currentSessionName}`;
+    renderTerminalTitle();
     showView('terminal');
 
     cleanupConnection();

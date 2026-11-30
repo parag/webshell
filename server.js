@@ -18,6 +18,7 @@ const { getSessionInfo, getActivityMap, startActivityTracker } = require('./lib/
 startActivityTracker();
 const { snapshotLiveSessions, reviveCommand, pickDir } = require('./lib/revive');
 const { cleanMachineName, systemMachineName } = require('./lib/machine-name');
+const { cleanLabel, parseLabels, TMUX_NAME_RE } = require('./lib/labels');
 const HOME_DIR = os.homedir();
 const DATA_DIR = path.join(__dirname, 'data');
 
@@ -611,6 +612,7 @@ app.get('/api/tmux/sessions', authMiddleware, (req, res) => {
       FROM sessions s JOIN projects p ON p.id = s.project_id
     `).all();
     const projByTmux = new Map(projRows.map(r => [r.tmux_name, { id: r.id, name: r.name }]));
+    const labels = getLabels();
     const list = output.split('\n').filter(Boolean).map(line => {
       const [name, attached, windows, activity, ...rest] = line.split('\t');
       return {
@@ -620,6 +622,7 @@ app.get('/api/tmux/sessions', authMiddleware, (req, res) => {
         activity: parseInt(activity, 10) || 0,
         path: rest.join('\t'),
         project: projByTmux.get(name) || null,
+        label: labels[name] || null,
       };
     });
     list.sort((a, b) => b.activity - a.activity);
@@ -627,6 +630,56 @@ app.get('/api/tmux/sessions', authMiddleware, (req, res) => {
   } catch (e) {
     res.status(500).json({ error: e.message || 'Failed to list sessions' });
   }
+});
+
+// --- Session nicknames (stored in settings under key 'session_labels') ---
+// { [tmuxName]: nickname }, shown in place of the session name on every page.
+// See lib/labels.js. The tmux session itself is never renamed.
+
+function getLabels() {
+  return parseLabels(getSetting('session_labels'));
+}
+
+function setLabel(tmuxName, label) {
+  const labels = getLabels();
+  if (label) labels[tmuxName] = label;
+  else delete labels[tmuxName];
+  setSetting('session_labels', JSON.stringify(labels));
+}
+
+function dropLabels(tmuxNames) {
+  const labels = getLabels();
+  let changed = false;
+  for (const n of tmuxNames) {
+    if (n in labels) { delete labels[n]; changed = true; }
+  }
+  if (changed) setSetting('session_labels', JSON.stringify(labels));
+}
+
+// Migration: nicknames used to live inside the grid layout and only showed there.
+if (getSetting('session_labels') === null) {
+  let old = {};
+  try {
+    old = parseLabels(JSON.stringify((JSON.parse(getSetting('grid') || '{}') || {}).labels || {}));
+  } catch {
+    // no usable grid layout
+  }
+  setSetting('session_labels', JSON.stringify(old));
+}
+
+app.get('/api/labels', authMiddleware, (req, res) => {
+  res.json(getLabels());
+});
+
+// An empty label removes the nickname.
+app.put('/api/labels/:name', authMiddleware, (req, res) => {
+  const name = req.params.name;
+  if (!TMUX_NAME_RE.test(name)) return res.status(400).json({ error: 'Invalid session name.' });
+  const raw = (req.body || {}).label;
+  if (typeof raw !== 'string') return res.status(400).json({ error: 'label is required' });
+  const label = cleanLabel(raw);
+  setLabel(name, label);
+  res.json({ name, label: label || null });
 });
 
 // --- Grid layout API (stored in settings under key 'grid') ---
@@ -683,17 +736,20 @@ function getGrid() {
   }
 }
 
+// `labels` in the answer is every session nickname (not only the grid's), so a
+// session added to the grid later shows its nickname straight away.
 app.get('/api/grid', authMiddleware, (req, res) => {
-  res.json(getGrid());
+  res.json({ ...getGrid(), labels: getLabels() });
 });
 
 app.put('/api/grid', authMiddleware, (req, res) => {
   const err = validateGrid(req.body);
   if (err) return res.status(400).json({ error: err });
   const { sessions, layout } = req.body;
-  const g = { sessions, layout, maximized: req.body.maximized ?? null, labels: normalizeGridLabels(req.body.labels, sessions)[1] };
+  // Nicknames are saved through /api/labels; any `labels` sent here are ignored.
+  const g = { sessions, layout, maximized: req.body.maximized ?? null };
   setSetting('grid', JSON.stringify(g));
-  res.json(g);
+  res.json({ ...g, labels: getLabels() });
 });
 
 // --- Projects API ---
@@ -729,11 +785,13 @@ app.get('/api/projects', authMiddleware, (req, res) => {
 // Alive sessions first, most recently active first; dead ones after, newest first.
 function enrichSessions(rows) {
   const info = getSessionInfo(rows.map(r => r.tmux_name));
+  const labels = getLabels();
   const out = rows.map(s => {
     const i = info.get(s.tmux_name);
     const { was_claude, ...rest } = s;
     return {
       ...rest,
+      label: labels[s.tmux_name] || null,
       alive: !!i,
       // Opening an ended session resumes Claude Code in it (see lib/revive.js).
       resumes_claude: !i && !!was_claude,
@@ -802,6 +860,7 @@ app.delete('/api/projects/:id', authMiddleware, (req, res) => {
   for (const s of sessions) {
     killTmuxSession(s.tmux_name);
   }
+  dropLabels(sessions.map(s => s.tmux_name));
 
   const result = db.prepare('DELETE FROM projects WHERE id = ?').run(id);
   if (result.changes === 0) return res.status(404).json({ error: 'Project not found.' });
@@ -858,6 +917,7 @@ app.delete('/api/sessions/:id', authMiddleware, (req, res) => {
   if (!session) return res.status(404).json({ error: 'Session not found.' });
 
   killTmuxSession(session.tmux_name);
+  dropLabels([session.tmux_name]);
   db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
   res.json({ ok: true });
 });

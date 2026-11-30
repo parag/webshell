@@ -451,7 +451,7 @@
     /**
      * @param {string} name tmux session name
      * @param {object} hooks { onStatus, onFocus, onRemove, onToggleMax, onRejected, onRename }
-     * @param {string|null} label grid-only nickname
+     * @param {string|null} label nickname
      */
     constructor(name, hooks, label) {
       this.name = name;
@@ -498,7 +498,7 @@
       this.setLabel(this.label);
     }
 
-    // --- Nickname (grid-only; the tmux session is never renamed) ---
+    // --- Nickname (shared with the home page; the tmux session is never renamed) ---
     get displayName() { return this.label || this.name; }
 
     setLabel(label) {
@@ -826,7 +826,6 @@
     const wasMaximized = state.maximized === name;
     const label = labelOf(name);
     state.sessions.splice(index, 1);
-    state.labels.delete(name);
     const pane = panes.get(name);
     if (pane) pane.dispose(); // detaches only; the tmux session keeps running
     panes.delete(name);
@@ -865,7 +864,19 @@
     if (label) state.labels.set(name, label); else state.labels.delete(name);
     pane.setLabel(label);
     render();
-    saveSoon();
+    saveLabel(name, label);
+  }
+
+  // Nicknames are shared with the home page, so they are saved on their own,
+  // not with the grid layout.
+  async function saveLabel(name, label) {
+    try {
+      const res = await api('PUT', `/api/labels/${encodeURIComponent(name)}`, { label });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (e) {
+      if (e.message === 'Unauthorized') return;
+      showNotice("Couldn't save the name", { error: true, actionLabel: 'Retry', onAction: () => saveLabel(name, labelOf(name) || '') });
+    }
   }
 
   function setLayout(layout) {
@@ -1069,7 +1080,7 @@
       const labels = data.labels && typeof data.labels === 'object' ? data.labels : {};
       for (const [name, v] of Object.entries(labels)) {
         const label = cleanLabel(v);
-        if (label && sessions.includes(name)) state.labels.set(name, label);
+        if (label) state.labels.set(name, label); // every nickname, also for sessions not in the grid yet
       }
     } catch (e) {
       if (e.message === 'Unauthorized') return;
@@ -1153,7 +1164,7 @@
       }),
       h('div', { class: 'picker-info' },
         h('div', { class: 'picker-name' },
-          h('span', { class: 'n', text: s.name }),
+          h('span', { class: 'n', text: labelOf(s.name) ? `${labelOf(s.name)} (${s.name})` : s.name }),
           s.attached > 0 ? h('span', { class: 'badge', title: `${s.attached} client(s) attached`, text: 'attached' }) : null),
         h('div', { class: 'picker-meta', text: meta })));
     return row;

@@ -20,6 +20,7 @@ This is ~300 lines of server code. No build step, no framework. One script to se
 - **First-visit setup** — no config files needed; set your password on first visit
 - **Quick session switching** — slide-out sidebar lets you jump between any session across all projects
 - **Change password** — update your password anytime from the sidebar settings
+- **Session nicknames** — give any session a free-text name ("Fix login bug") from the home page, the Recent list, the terminal header or a grid pane; it shows everywhere, and the tmux session is not renamed
 - **Machine name in the tab** — the browser tab reads "MacMini - Terminal"; set the name in Settings so tabs for different machines are easy to tell apart
 - **Mobile-optimized** — full-screen terminal with touch support, virtual keyboard handling
 - **Secure** — HTTPS via Let's Encrypt, bcrypt-hashed password, no unnecessary open ports
@@ -245,6 +246,13 @@ The LaunchAgent above starts webshell itself at login.
 6. Tap **←** to detach (session stays alive)
 7. Tap the **hamburger menu** (top-left) to open the sidebar — switch between any session across all projects without navigating back
 8. Tap **Settings** in the sidebar to change your password or the machine name
+
+To name a session, tap the pencil on its row (home or Recent), tap the title at the top
+of an open terminal, or use the pencil on a grid pane. The nickname replaces the session's
+own name on every page, with the original shown small beside it. Up to 60 characters; save
+an empty name to remove it. Nicknames are one shared list (`/api/labels`), so a name set
+in the grid shows on the home page and the other way round. Deleting a session or project
+removes its nicknames.
 
 The machine name is what the browser tab shows: "MacMini - Terminal", and "MacMini - Grid"
 on the grid page. Until you set one it is the computer's own name (on macOS the name from
