@@ -12,7 +12,10 @@ const bcrypt = require('bcryptjs');
 
 const multer = require('multer');
 const { clientKey, isLoopback } = require('./lib/client-key');
-const { getSessionInfo, getActivityMap } = require('./lib/session-info');
+const { getSessionInfo, getActivityMap, startActivityTracker } = require('./lib/session-info');
+// "Last updated" on the home page = when a session's text last changed, not tmux's
+// activity time (which a resize redraw also bumps). Sampled every 10 s.
+startActivityTracker();
 const { snapshotLiveSessions, reviveCommand, pickDir } = require('./lib/revive');
 const { cleanMachineName, systemMachineName } = require('./lib/machine-name');
 const HOME_DIR = os.homedir();
