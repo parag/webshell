@@ -1,6 +1,6 @@
 const express = require('express');
 const http = require('http');
-const { WebSocketServer } = require('ws');
+const { WebSocketServer, WebSocket } = require('ws');
 const pty = require('node-pty');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
@@ -19,6 +19,10 @@ startActivityTracker();
 const { snapshotLiveSessions, reviveCommand, pickDir } = require('./lib/revive');
 const { cleanMachineName, systemMachineName } = require('./lib/machine-name');
 const { cleanLabel, parseLabels, TMUX_NAME_RE } = require('./lib/labels');
+const {
+  normalizeMachineUrl, parseMachines, publicMachine, machineWsUrl, pickSessions,
+  SESSION_RE, ID_RE, MAX_MACHINES,
+} = require('./lib/machines');
 const HOME_DIR = os.homedir();
 const DATA_DIR = path.join(__dirname, 'data');
 
@@ -809,14 +813,258 @@ function enrichSessions(rows) {
 }
 
 // Every project session, for the flat "Recent" list on the home page.
-app.get('/api/sessions', authMiddleware, (req, res) => {
+function allLocalSessions() {
   const rows = db.prepare(`
     SELECT s.id, s.name, s.tmux_name, s.created_at, s.project_id, s.was_claude,
            p.name AS project_name, p.directory AS project_directory
     FROM sessions s JOIN projects p ON p.id = s.project_id
   `).all();
-  res.json(enrichSessions(rows));
+  return enrichSessions(rows);
+}
+
+app.get('/api/sessions', authMiddleware, (req, res) => {
+  res.json(allLocalSessions());
 });
+
+// --- Other machines ("All machines" view; see lib/machines.js) ---
+// This server signs in to the other webshell machines, asks each for its
+// sessions and relays terminals to them. The other machines need no changes.
+
+const MACHINE_TIMEOUT_MS = 6000;
+
+function getMachines() {
+  return parseMachines(getSetting('machines'));
+}
+
+function saveMachines(list) {
+  setSetting('machines', JSON.stringify(list));
+}
+
+// Read-modify-write in one synchronous step, so slow network calls in between
+// never write back a stale list. `change` gets the machine and may edit it.
+function updateMachine(id, change) {
+  const list = getMachines();
+  const m = list.find(x => x.id === id);
+  if (!m) return null;
+  change(m);
+  saveMachines(list);
+  return m;
+}
+
+// Forget a token the machine no longer accepts (unless it was replaced meanwhile).
+function forgetMachineToken(id, token) {
+  updateMachine(id, m => { if (m.token === token) m.token = null; });
+}
+
+// One request to a machine. Never follows redirects, so the token cannot be
+// sent anywhere but the address that was added.
+async function machineFetch(m, method, apiPath, body, withToken = true) {
+  const headers = { Accept: 'application/json' };
+  if (withToken && m.token) headers.Authorization = `Bearer ${m.token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(m.url + apiPath, {
+    method, headers, redirect: 'error',
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(MACHINE_TIMEOUT_MS),
+  });
+  let json = null;
+  try {
+    json = await res.json();
+  } catch {
+    // not JSON
+  }
+  return { status: res.status, json };
+}
+
+function findMachine(req, res) {
+  const id = req.params.id;
+  const m = ID_RE.test(id) ? getMachines().find(x => x.id === id) : null;
+  if (!m) res.status(404).json({ error: 'Machine not found.' });
+  return m;
+}
+
+app.get('/api/machines', authMiddleware, (req, res) => {
+  res.json(getMachines().map(publicMachine));
+});
+
+// Add a machine by address. It must answer like a webshell.
+app.post('/api/machines', authMiddleware, async (req, res) => {
+  const url = normalizeMachineUrl((req.body || {}).url);
+  if (!url) return res.status(400).json({ error: 'Enter the address of a webshell, like https://mini.example.ts.net' });
+  const self = [`${req.protocol}://${req.get('host')}`, `http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`];
+  if (self.includes(url)) return res.status(400).json({ error: 'That is this machine; it is always in the list.' });
+  const list = getMachines();
+  if (list.some(m => m.url === url)) return res.status(400).json({ error: 'That machine is already added.' });
+  if (list.length >= MAX_MACHINES) return res.status(400).json({ error: `At most ${MAX_MACHINES} machines.` });
+
+  let status;
+  try {
+    status = await machineFetch({ url }, 'GET', '/api/setup-status', undefined, false);
+  } catch {
+    return res.status(400).json({ error: `Could not reach ${url} from this machine.` });
+  }
+  if (status.status !== 200 || !status.json || typeof status.json.setup_done !== 'boolean') {
+    return res.status(400).json({ error: `${url} did not answer like a webshell.` });
+  }
+  const custom = cleanMachineName((req.body || {}).name);
+  const m = {
+    id: crypto.randomBytes(6).toString('hex'),
+    url,
+    name: custom || cleanMachineName(status.json.machine_name) || new URL(url).hostname,
+    token: null,
+    custom_name: !!custom,
+  };
+  const now = getMachines();
+  if (now.some(x => x.url === url)) return res.status(400).json({ error: 'That machine is already added.' });
+  now.push(m);
+  saveMachines(now);
+  res.json(publicMachine(m));
+});
+
+// Sign in to a machine with its own password. The password is passed on once
+// and not kept; only the token the machine hands back is stored.
+app.post('/api/machines/:id/login', authMiddleware, async (req, res) => {
+  const m = findMachine(req, res);
+  if (!m) return;
+  const password = (req.body || {}).password;
+  if (typeof password !== 'string' || !password) return res.status(400).json({ error: 'Password is required.' });
+  let r;
+  try {
+    r = await machineFetch(m, 'POST', '/api/login', { password }, false);
+  } catch {
+    return res.status(502).json({ error: `Could not reach ${m.name}.` });
+  }
+  const token = r.json && r.json.token;
+  if (r.status !== 200 || typeof token !== 'string' || !/^[A-Za-z0-9_-]{16,200}$/.test(token)) {
+    const msg = (r.json && typeof r.json.error === 'string' && r.json.error.slice(0, 200)) || `Sign-in failed (${r.status}).`;
+    // Never 401 here: to the page that would mean its own sign-in to this machine ended.
+    return res.status(r.status === 429 ? 429 : 400).json({ error: `${m.name}: ${msg}` });
+  }
+  let name = null;
+  if (!m.custom_name) {
+    try {
+      const info = await machineFetch({ ...m, token }, 'GET', '/api/settings/machine');
+      if (info.status === 200 && info.json) name = cleanMachineName(info.json.name);
+    } catch {
+      // an older webshell without a machine name: keep what we have
+    }
+  }
+  const saved = updateMachine(m.id, x => { x.token = token; if (name) x.name = name; });
+  if (!saved) return res.status(404).json({ error: 'Machine not found.' });
+  res.json(publicMachine(saved));
+});
+
+// Remove a machine from the list, signing out of it first if we can.
+app.delete('/api/machines/:id', authMiddleware, async (req, res) => {
+  const m = findMachine(req, res);
+  if (!m) return;
+  if (m.token) {
+    try {
+      await machineFetch(m, 'POST', '/api/logout');
+    } catch {
+      // unreachable: its token simply expires
+    }
+  }
+  saveMachines(getMachines().filter(x => x.id !== m.id));
+  res.json({ ok: true });
+});
+
+// status: ok | signed_out | unreachable | error
+async function machineSessions(m) {
+  const base = publicMachine(m);
+  if (!m.token) return { ...base, status: 'signed_out', sessions: [] };
+  let r;
+  try {
+    r = await machineFetch(m, 'GET', '/api/sessions');
+  } catch {
+    return { ...base, status: 'unreachable', sessions: [] };
+  }
+  if (r.status === 401) {
+    forgetMachineToken(m.id, m.token);
+    return { ...base, signed_in: false, status: 'signed_out', sessions: [] };
+  }
+  if (r.status !== 200 || !Array.isArray(r.json)) return { ...base, status: 'error', sessions: [] };
+  return { ...base, status: 'ok', sessions: pickSessions(r.json) };
+}
+
+// Several open pages share one round of requests to the other machines.
+let machinesInFlight = null;
+
+// Every session on this machine and on each added machine.
+app.get('/api/machines/sessions', authMiddleware, async (req, res) => {
+  try {
+    if (!machinesInFlight) {
+      machinesInFlight = Promise.all(getMachines().map(machineSessions)).finally(() => { machinesInFlight = null; });
+    }
+    const remote = await machinesInFlight;
+    const local = { id: null, local: true, name: machineNameInfo().name, url: null, signed_in: true, status: 'ok', sessions: allLocalSessions() };
+    res.json({ machines: [local, ...remote] });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Failed to list machines' });
+  }
+});
+
+// Relay one terminal to the same session on another machine. Messages pass
+// through untouched in both directions, so that machine behaves exactly as if
+// the browser had connected to it directly (including bringing an ended session back).
+function relayToMachine(ws, machineId, tmuxName) {
+  const m = ID_RE.test(machineId) ? getMachines().find(x => x.id === machineId) : null;
+  if (!m || !tmuxName || !SESSION_RE.test(tmuxName)) {
+    ws.close(1008, 'Invalid session');
+    return;
+  }
+  const signInAgain = `Sign in to ${m.name} again`;
+  if (!m.token) {
+    ws.close(4502, signInAgain);
+    return;
+  }
+  const remote = new WebSocket(machineWsUrl(m, tmuxName), { handshakeTimeout: MACHINE_TIMEOUT_MS, followRedirects: false });
+  const pending = [];
+  let done = false;
+  const finish = (code, reason) => {
+    if (done) return;
+    done = true;
+    try { remote.terminate(); } catch {}
+    if (ws.readyState === 1) ws.close(code, reason);
+  };
+
+  ws.on('message', (data, isBinary) => {
+    if (remote.readyState === WebSocket.OPEN) remote.send(data, { binary: isBinary });
+    else if (pending.length < 200) pending.push([data, isBinary]);
+  });
+  remote.on('open', () => {
+    for (const [data, isBinary] of pending) remote.send(data, { binary: isBinary });
+    pending.length = 0;
+  });
+  remote.on('message', (data, isBinary) => {
+    if (ws.readyState === 1) ws.send(data, { binary: isBinary });
+  });
+  remote.on('unexpected-response', (request, response) => {
+    request.destroy();
+    if (response.statusCode === 401) {
+      forgetMachineToken(m.id, m.token);
+      finish(4502, signInAgain);
+    } else {
+      finish(1013, 'Machine unavailable');
+    }
+  });
+  remote.on('close', code => {
+    if (code === 4401) {
+      forgetMachineToken(m.id, m.token);
+      finish(4502, signInAgain);
+    } else {
+      finish(1000, 'closed');
+    }
+  });
+  remote.on('error', () => finish(1013, 'Machine unreachable'));
+
+  const drop = () => {
+    done = true;
+    try { remote.terminate(); } catch {}
+  };
+  ws.on('close', drop);
+  ws.on('error', drop);
+}
 
 app.post('/api/projects', authMiddleware, (req, res) => {
   const { name } = req.body || {};
@@ -1112,6 +1360,13 @@ function bridgePty(ws, target, onExit) {
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url, 'http://localhost');
   const tmuxName = url.searchParams.get('session');
+
+  // A session on another machine: relay to that machine's own terminal socket.
+  const machineId = url.searchParams.get('machine');
+  if (machineId) {
+    relayToMachine(ws, machineId, tmuxName);
+    return;
+  }
 
   // Attach-only mode: attach to an existing tmux session by exact name, never create
   if (url.searchParams.get('attach') === '1') {

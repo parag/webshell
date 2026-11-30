@@ -20,6 +20,7 @@ This is ~300 lines of server code. No build step, no framework. One script to se
 - **First-visit setup** — no config files needed; set your password on first visit
 - **Quick session switching** — slide-out sidebar lets you jump between any session across all projects
 - **Change password** — update your password anytime from the sidebar settings
+- **All machines** — add your other webshell machines to one of them and see every session on every machine in one list, with terminals opening in place
 - **Session nicknames** — give any session a free-text name ("Fix login bug") from the home page, the Recent list, the terminal header or a grid pane; it shows everywhere, and the tmux session is not renamed
 - **Machine name in the tab** — the browser tab reads "MacMini - Terminal"; set the name in Settings so tabs for different machines are easy to tell apart
 - **Mobile-optimized** — full-screen terminal with touch support, virtual keyboard handling
@@ -259,6 +260,32 @@ on the grid page. Until you set one it is the computer's own name (on macOS the 
 System Settings, elsewhere the host name). A name you set is also shown on the sign-in
 page; the computer's own name is only shown after sign-in. Up to 40 characters; save an
 empty name to go back to the default.
+
+## All machines (one view of every webshell)
+
+If you run webshell on several machines, pick the one that can reach all the others
+(for example a laptop on your tailnet) and use its **All machines** tab on the home page.
+
+1. Tap **+ Add machine** and enter the other webshell's address, like
+   `https://mini.example.ts.net`.
+2. Sign in with that machine's webshell password.
+3. Its sessions appear in the list next to this machine's, most recently active first,
+   each tagged with its machine name. Tap one to open its terminal here.
+
+How it works: this machine's server signs in to each added machine, asks it for its
+sessions (`/api/sessions`) and relays the terminal (`/ws`). The browser only talks to
+this one webshell, and the other machines need no changes or settings: they see an
+ordinary signed-in client.
+
+- The password you type is passed to that machine once and not kept. The sign-in token it
+  returns is stored in `data/webshell.db` on this machine and never sent to the browser.
+  Anyone who can read that file can open terminals on the added machines, so keep it private.
+- Tokens last 30 days (or until that machine's password changes); the machine then shows
+  **Sign in** again.
+- A machine that cannot be reached shows as unreachable and the rest of the list still loads.
+- Sessions on other machines can be opened but not renamed, created or deleted from here;
+  do that on the machine itself. Opening an ended session brings it back, as it would there.
+- Requests to an added machine never follow redirects, and time out after 6 seconds.
 
 ## Architecture
 

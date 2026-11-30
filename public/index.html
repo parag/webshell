@@ -134,6 +134,23 @@
   .session-row .card-info p .tag { margin-left: 0; margin-right: 6px; vertical-align: 1px; }
   .title-project { color: #8b949e; font-weight: 500; }
   .title-sep { color: #6e7681; margin: 0 6px; font-weight: 400; }
+  .tag-machine { color: #79c0ff; background: #12263f; margin-left: 0; margin-right: 8px; }
+  .machine-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .machine-chip {
+    display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: #e6edf3;
+    background: #161b22; border: 1px solid #30363d; border-radius: 16px; padding: 4px 6px 4px 12px; min-height: 32px;
+  }
+  .machine-chip .dot { width: 8px; height: 8px; border-radius: 50%; background: #3fb950; flex-shrink: 0; }
+  .machine-chip.st-signed_out .dot { background: #d29922; }
+  .machine-chip.st-unreachable .dot, .machine-chip.st-error .dot { background: #f85149; }
+  .machine-chip .meta { color: #8b949e; font-size: 12px; padding-right: 6px; }
+  .machine-chip button {
+    background: #21262d; border: 1px solid #30363d; color: #e6edf3; border-radius: 12px;
+    font-size: 12px; padding: 2px 10px; min-height: 24px; cursor: pointer; touch-action: manipulation;
+  }
+  .machine-chip button.x { background: none; border: none; color: #8b949e; font-size: 16px; padding: 0 6px; }
+  .machine-chip button.x:hover { color: #f85149; }
+  button.machine-chip.add { cursor: pointer; padding: 4px 14px; color: #58a6ff; touch-action: manipulation; }
   .title-tmux { color: #6e7681; font-weight: 400; font-size: 12px; margin-left: 8px; }
   .card-rename { font-size: 16px; }
   .card-rename:hover { color: #58a6ff; }
@@ -432,6 +449,7 @@
   <div class="home-tabs" id="home-tabs" role="tablist">
     <button role="tab" data-mode="projects" aria-selected="true">By project</button>
     <button role="tab" data-mode="recent" aria-selected="false" title="Every session, most recently updated first">Recent</button>
+    <button role="tab" data-mode="machines" aria-selected="false" title="Every session on this machine and on the other machines you add">All machines</button>
   </div>
   <div class="item-list" id="projects-list"></div>
 </div>
@@ -536,6 +554,35 @@
   </div>
 </div>
 
+<!-- Add Machine Modal -->
+<div class="modal-overlay" id="machine-add-modal">
+  <div class="modal">
+    <h2>Add a machine</h2>
+    <p style="font-size:12px;color:#6e7681;margin-bottom:12px">The address of another webshell that this machine can reach. Its sessions will show in All machines, and its terminals open here.</p>
+    <input type="url" id="machine-add-url" placeholder="https://mini.example.ts.net" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <input type="text" id="machine-add-name" maxlength="40" placeholder="Name (optional, uses the machine's own)" autocomplete="off" spellcheck="false">
+    <div class="modal-error" id="machine-add-error"></div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="machine-add-cancel">Cancel</button>
+      <button class="btn btn-primary" id="machine-add-save" style="max-width:none">Add</button>
+    </div>
+  </div>
+</div>
+
+<!-- Machine Sign-in Modal -->
+<div class="modal-overlay" id="machine-signin-modal">
+  <div class="modal">
+    <h2>Sign in to <span id="machine-signin-name"></span></h2>
+    <p style="font-size:12px;color:#6e7681;margin-bottom:12px">Enter that machine's webshell password. It is passed to <b id="machine-signin-url"></b> once and not kept; this machine keeps only the sign-in it gets back.</p>
+    <input type="password" id="machine-signin-password" placeholder="Password" autocomplete="off">
+    <div class="modal-error" id="machine-signin-error"></div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="machine-signin-cancel">Cancel</button>
+      <button class="btn btn-primary" id="machine-signin-save" style="max-width:none">Sign in</button>
+    </div>
+  </div>
+</div>
+
 <!-- Rename Session Modal -->
 <div class="modal-overlay" id="rename-modal">
   <div class="modal">
@@ -629,6 +676,7 @@
   let currentProject = null;
   let currentSessionName = null;
   let currentTmuxName = null;
+  let currentMachineId = null; // the other machine the open terminal is on, or null for this one
   let pingInterval = null;
   let reconnectTimeout = null;
   let reconnectDelay = 1000;
@@ -1109,7 +1157,7 @@
 
   // Home has two modes: projects (grouped, accordion) and recent (every session, flat).
   const HOME_MODE_KEY = 'webshell.homeMode';
-  let homeMode = (() => { try { return localStorage.getItem(HOME_MODE_KEY) === 'recent' ? 'recent' : 'projects'; } catch { return 'projects'; } })();
+  let homeMode = (() => { try { const m = localStorage.getItem(HOME_MODE_KEY); return m === 'recent' || m === 'machines' ? m : 'projects'; } catch { return 'projects'; } })();
   let loadRecentSeq = 0;
   const homeTabs = document.querySelectorAll('#home-tabs [data-mode]');
   function applyHomeMode() {
@@ -1141,6 +1189,153 @@
     } catch {}
   }
 
+  // --- All machines: every session here and on the other machines ---
+  // This machine's server fetches the other machines' lists and relays their
+  // terminals, so everything on this tab goes through this one webshell.
+  let loadMachinesSeq = 0;
+  let machinesShown = {}; // id -> { name, url }
+
+  function machineChipHtml(m) {
+    const n = (m.sessions || []).filter(x => x.alive).length;
+    if (m.local) {
+      return `<span class="machine-chip st-ok"><span class="dot"></span>${escAttr(m.name)}<span class="meta">this machine &middot; ${n} live</span></span>`;
+    }
+    const id = escAttr(m.id);
+    const state = m.status === 'ok' ? `<span class="meta">${n} live</span>`
+      : m.status === 'signed_out' ? `<button data-machine-signin="${id}">Sign in</button>`
+      : m.status === 'unreachable' ? '<span class="meta">unreachable</span>'
+      : '<span class="meta">error</span>';
+    return `<span class="machine-chip st-${escAttr(m.status)}" title="${escAttr(m.url)}"><span class="dot"></span>${escAttr(m.name)}${state}<button class="x" data-machine-remove="${id}" title="Remove ${escAttr(m.name)}" aria-label="Remove ${escAttr(m.name)}">&times;</button></span>`;
+  }
+
+  function machineRowHtml(s, m, fetchedAt) {
+    if (m.local) noteLabel(s);
+    const status = !s.alive ? 'dead' : s.attached ? 'attached' : 'detached';
+    const statusText = s.alive ? status : endedText(s);
+    let when = '';
+    if (s.alive && s.idle != null) {
+      when = `active ${relTime(s.idle, fetchedAt)}`;
+    } else if (s.created_at) {
+      const date = new Date(s.created_at * 1000);
+      when = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    }
+    const claude = s.is_claude
+      ? `<span class="tag tag-claude${s.claude_busy ? ' busy' : ''}" title="Claude Code ${s.claude_busy ? 'is working' : 'is waiting'}">Claude${s.claude_busy ? ' &middot; working' : ' &middot; idle'}</span>`
+      : '';
+    const nameHtml = s.label
+      ? `${escAttr(s.label)}<span class="title-tmux">${escAttr(s.name)}</span>`
+      : escAttr(s.name);
+    const preview = s.alive
+      ? `<div class="session-preview">${(s.preview && s.preview.length)
+          ? s.preview.map(l => `<div>${escAttr(l)}</div>`).join('')
+          : '<div class="preview-empty">(blank screen)</div>'}</div>`
+      : '';
+    return `
+      <div class="session-row machine-row${s.alive ? ' has-preview' : ''}" data-machine="${escAttr(m.local ? '' : m.id)}" data-machine-name="${escAttr(m.name)}" data-tmux="${escAttr(s.tmux_name)}" data-session-name="${escAttr(s.name)}" data-session-label="${escAttr(s.label || '')}" data-session-project="${escAttr(s.project_id == null ? '' : s.project_id)}" data-project-name="${escAttr(s.project_name || '')}" role="button" tabindex="0">
+        <div class="session-status ${status}"></div>
+        <div class="card-info">
+          <h3><span class="tag tag-machine">${escAttr(m.name)}</span><span class="title-project">${escAttr(s.project_name || '')}</span><span class="title-sep">&rarr;</span>${nameHtml}</h3>
+          <p>${claude}${statusText}${when ? ' &middot; ' + escAttr(when) : ''}</p>
+          ${preview}
+        </div>
+      </div>`;
+  }
+
+  async function loadMachines() {
+    const seq = ++loadMachinesSeq;
+    try {
+      const data = await apiJson('GET', '/api/machines/sessions');
+      if (seq !== loadMachinesSeq || homeMode !== 'machines') return;
+      if (!data || !Array.isArray(data.machines)) return;
+      const fetchedAt = Date.now();
+      machinesShown = {};
+      const rows = [];
+      for (const m of data.machines) {
+        if (!m.local) machinesShown[m.id] = { name: m.name, url: m.url };
+        for (const s of m.sessions || []) rows.push({ s, m });
+      }
+      // Live first, then the most recently active. Idle time (not a clock time)
+      // is compared, so machines whose clocks disagree still sort correctly.
+      const idle = x => (x.s.alive && x.s.idle != null ? x.s.idle : Infinity);
+      rows.sort((a, b) => (b.s.alive - a.s.alive) || (idle(a) - idle(b)) || ((b.s.created_at || 0) - (a.s.created_at || 0)));
+      const bar = '<div class="machine-bar">' + data.machines.map(machineChipHtml).join('')
+        + '<button class="machine-chip add" data-machine-add>+ Add machine</button></div>';
+      const hint = data.machines.length === 1
+        ? '<div class="list-empty" style="padding:24px 20px"><span>&#127760;</span>Only this machine so far.<br>Add your other webshell machines to see all their sessions here.</div>'
+        : '';
+      const list = rows.length
+        ? '<div class="project-sessions" style="display:block;border-top:1px solid #30363d;border-radius:10px">'
+          + rows.map(r => machineRowHtml(r.s, r.m, fetchedAt)).join('') + '</div>'
+        : (hint ? '' : '<div class="list-empty"><span>&#9201;</span>No sessions on any machine yet.</div>');
+      projectsList.innerHTML = bar + list + hint;
+      projectsList.scrollTop = projectsScrollTop;
+    } catch {}
+  }
+
+  const machineAddModal = document.getElementById('machine-add-modal');
+  const machineSigninModal = document.getElementById('machine-signin-modal');
+  let signinMachineId = null;
+
+  function openMachineAdd() {
+    document.getElementById('machine-add-url').value = '';
+    document.getElementById('machine-add-name').value = '';
+    document.getElementById('machine-add-error').style.display = 'none';
+    machineAddModal.classList.add('active');
+    setTimeout(() => document.getElementById('machine-add-url').focus(), 100);
+  }
+  function openMachineSignin(id, name, url) {
+    signinMachineId = id;
+    document.getElementById('machine-signin-name').textContent = name;
+    document.getElementById('machine-signin-url').textContent = url;
+    document.getElementById('machine-signin-password').value = '';
+    document.getElementById('machine-signin-error').style.display = 'none';
+    machineSigninModal.classList.add('active');
+    setTimeout(() => document.getElementById('machine-signin-password').focus(), 100);
+  }
+  // POST and show the server's own message on failure. Returns the JSON or null.
+  async function machinePost(path, body, errorEl) {
+    errorEl.style.display = 'none';
+    try {
+      const res = await api('POST', path, body);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((data && data.error) || 'Failed.');
+      return data;
+    } catch (e) {
+      errorEl.textContent = e.message || 'Failed.';
+      errorEl.style.display = 'block';
+      return null;
+    }
+  }
+  document.getElementById('machine-add-cancel').addEventListener('click', () => machineAddModal.classList.remove('active'));
+  machineAddModal.addEventListener('click', e => { if (e.target === machineAddModal) machineAddModal.classList.remove('active'); });
+  document.getElementById('machine-add-save').addEventListener('click', async () => {
+    const m = await machinePost('/api/machines', {
+      url: document.getElementById('machine-add-url').value,
+      name: document.getElementById('machine-add-name').value,
+    }, document.getElementById('machine-add-error'));
+    if (!m) return;
+    machineAddModal.classList.remove('active');
+    loadMachines();
+    openMachineSignin(m.id, m.name, m.url);
+  });
+  ['machine-add-url', 'machine-add-name'].forEach(id => document.getElementById(id).addEventListener('keydown', e => {
+    if (e.key === 'Enter') document.getElementById('machine-add-save').click();
+  }));
+  document.getElementById('machine-signin-cancel').addEventListener('click', () => machineSigninModal.classList.remove('active'));
+  machineSigninModal.addEventListener('click', e => { if (e.target === machineSigninModal) machineSigninModal.classList.remove('active'); });
+  document.getElementById('machine-signin-save').addEventListener('click', async () => {
+    if (!signinMachineId) return;
+    const input = document.getElementById('machine-signin-password');
+    const m = await machinePost(`/api/machines/${encodeURIComponent(signinMachineId)}/login`, { password: input.value }, document.getElementById('machine-signin-error'));
+    input.value = '';
+    if (!m) return;
+    machineSigninModal.classList.remove('active');
+    loadMachines();
+  });
+  document.getElementById('machine-signin-password').addEventListener('keydown', e => {
+    if (e.key === 'Enter') document.getElementById('machine-signin-save').click();
+  });
+
   // Keep home fresh while it is on screen: every 5 s, not while hidden or a dialog is open.
   setInterval(() => {
     if (document.hidden) return;
@@ -1152,6 +1347,7 @@
 
   async function loadProjects() {
     if (homeMode === 'recent') return loadRecent();
+    if (homeMode === 'machines') return loadMachines();
     const seq = ++loadProjectsSeq;
     try {
       const projects = await apiJson('GET', '/api/projects');
@@ -1327,6 +1523,40 @@
       currentProject = { id: p.id, name: p.name };
       currentFilesBaseDir = p.dir || null;
       loadFiles(p.dir || null);
+      return;
+    }
+    if (e.target.closest('[data-machine-add]')) {
+      openMachineAdd();
+      return;
+    }
+    const signinBtn = e.target.closest('[data-machine-signin]');
+    if (signinBtn) {
+      const m = machinesShown[signinBtn.dataset.machineSignin];
+      if (m) openMachineSignin(signinBtn.dataset.machineSignin, m.name, m.url);
+      return;
+    }
+    const removeBtn = e.target.closest('[data-machine-remove]');
+    if (removeBtn) {
+      const m = machinesShown[removeBtn.dataset.machineRemove];
+      if (m && confirm(`Remove ${m.name} from All machines? Its sessions keep running.`)) {
+        try { await api('DELETE', `/api/machines/${encodeURIComponent(removeBtn.dataset.machineRemove)}`); } catch {}
+        loadMachines();
+      }
+      return;
+    }
+    const machineRow = e.target.closest('.machine-row[data-tmux]');
+    if (machineRow) {
+      const d = machineRow.dataset;
+      if (d.machine) {
+        // On another machine: the terminal is relayed through this one.
+        currentProject = { id: null, name: `${d.machineName} · ${d.projectName}` };
+        currentSessionName = d.sessionLabel || d.sessionName;
+        connectToSession(d.tmux, d.machine);
+      } else {
+        currentProject = { id: d.sessionProject, name: d.projectName };
+        currentSessionName = d.sessionName;
+        connectToSession(d.tmux);
+      }
       return;
     }
     const retryBtn = e.target.closest('[data-retry-sessions]');
@@ -1582,11 +1812,12 @@
   const terminalContainer = document.getElementById('terminal-container');
 
   function renderTerminalTitle() {
-    terminalTitle.innerHTML = `<span class="breadcrumb-project">${escAttr(currentProject.name)}</span> / ${escAttr(sessionLabels[currentTmuxName] || currentSessionName)}`;
-    terminalTitle.title = 'Tap to rename';
+    terminalTitle.innerHTML = `<span class="breadcrumb-project">${escAttr(currentProject.name)}</span> / ${escAttr(currentMachineId ? currentSessionName : (sessionLabels[currentTmuxName] || currentSessionName))}`;
+    terminalTitle.title = currentMachineId ? '' : 'Tap to rename';
   }
   terminalTitle.addEventListener('click', () => {
-    if (currentTmuxName) openRename(currentTmuxName, currentSessionName, null);
+    // Nicknames of sessions on another machine are set on that machine.
+    if (currentTmuxName && !currentMachineId) openRename(currentTmuxName, currentSessionName, null);
   });
 
   function cleanupConnection() {
@@ -1599,7 +1830,7 @@
     if (currentWs) { currentWs.close(); currentWs = null; }
 
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}&session=${encodeURIComponent(tmuxName)}`);
+    const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}&session=${encodeURIComponent(tmuxName)}${currentMachineId ? '&machine=' + encodeURIComponent(currentMachineId) : ''}`);
     currentWs = ws;
 
     ws.onopen = () => {
@@ -1627,6 +1858,12 @@
       if (event.code === 4401) {
         sessionStorage.removeItem('token'); token = null; currentTmuxName = null;
         showView('login');
+        return;
+      }
+      // The other machine wants a fresh sign-in: retrying would not help
+      if (event.code === 4502) {
+        connStatus.textContent = event.reason || 'Machine unavailable';
+        connStatus.className = 'connection-status disconnected';
         return;
       }
       // Only auto-reconnect if we're still on the terminal view for this session
@@ -1686,7 +1923,9 @@
     }
   }
 
-  function connectToSession(tmuxName) {
+  // machineId: set when the session is on another machine (All machines tab).
+  function connectToSession(tmuxName, machineId) {
+    currentMachineId = machineId || null;
     currentTmuxName = tmuxName;
     renderTerminalTitle();
     showView('terminal');
