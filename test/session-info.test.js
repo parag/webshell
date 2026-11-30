@@ -136,3 +136,21 @@ test('noteContent: seeds from tmux, keeps time on same key, moves on change', ()
   assert.strictEqual(noteContent(name, t2, 5200, 5200), 5200);  // text changed
   assert.strictEqual(noteContent(name + 'x', t1, 0, 7000), 7000); // no tmux time: now
 });
+
+test('summarizeScreen recognises the input box of a named session', () => {
+  // Claude Code writes the session name into the top rule of the input box.
+  const top = '─'.repeat(60) + ' Zerodha Onboarding ─';
+  const body = ['⏺ Ran the tests', '  ⎿  12 passed', '⏺ All green and nothing else to report here.'];
+  const frame = footer => [...body, '', top, '❯ ', RULE, footer].join('\n');
+  const idle = summarizeScreen(frame('  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent'));
+  assert.ok(idle.claudeScreen);
+  assert.ok(!idle.claudeBusy);
+  assert.deepStrictEqual(idle.lines, body);
+  // The footer and the name are not content: a footer that changes is not activity.
+  const other = summarizeScreen(frame('  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 3 agents'));
+  assert.strictEqual(other.text, idle.text);
+  assert.ok(!idle.text.includes('Zerodha'));
+  assert.ok(summarizeScreen(frame('  ⏵⏵ bypass permissions on · esc to interrupt')).claudeBusy);
+  // Ordinary text with dashes in it is still text.
+  assert.ok(!summarizeScreen(['a', '-'.repeat(40) + ' not a rule -', '❯ x', RULE, 'f'].join('\n')).claudeScreen);
+});
